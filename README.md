@@ -56,7 +56,7 @@ This exposes the Vite shell at `http://localhost:3001`.
 `bun link` puts a `webcode` command on your PATH:
 
 ```sh
-webcode service install     # register it to run at boot, start it, print the URLs
+webcode service install     # register it to run at boot (Windows: at logon), start it, print the URLs
 webcode service start       # start it; waits until it answers, then prints the URLs
 webcode service status      # service state + live local / portless / Tailscale URLs
 webcode service stop        # stop it, including vite, VS Code and the terminals
@@ -72,7 +72,8 @@ webcode share off           # remove that tailnet route
 `tailscale serve` at its base path (tailnet-only; it refuses while Funnel is
 on, since the route would then be public). `install` runs `start.ts` on a fixed port
 (4390) with `WEBCODE_BASE_PATH=/webcode` and `TAILSCALE_SERVE=1`; override with
-`--port <n>`, `--terminal-ws-port <n>`, `--base <path>` or `--no-tailscale`.
+`--port <n>`, `--terminal-ws-port <n>`, `--base <path>`, `--no-tailscale` or
+(Windows) `--headless`.
 Logs go to `.logs/webcode.log`. `status` reads URLs from what's actually
 running, so it also works for a manual `bun run dev`.
 
@@ -86,15 +87,22 @@ The service is platform-specific (adapters in `service/`):
   Tailscale route, make yourself operator once:
   `sudo tailscale set --operator=$USER`. `KillMode=control-group` makes
   `stop` end the whole tree; `Restart=always` brings it back after a crash.
-- **Windows** (`service/windows.ts`): a scheduled task at boot, as you (S4U
-  logon, so no stored password, one UAC click to install), via `serve.ps1`
-  behind a static `portless alias`. The launcher sits in a kill-on-close job
-  object, so `stop` ends the whole tree. The task doesn't start the portless
-  proxy, because a proxy in the task's session would drop your desktop apps'
-  routes; `webcode.localhost` works whenever your desktop's portless proxy
-  runs, and the Tailscale URL needs no proxy.
-  For Codex's Session 0 sandbox startup issue, see the opt-in
-  [service desktop repair](docs/windows-codex-sandbox.md).
+- **Windows** (`service/windows.ts`): a scheduled task that runs as you (no
+  stored password, one UAC click to install), via `serve.ps1` behind a static
+  `portless alias`. By default it runs **in your interactive desktop session**
+  (session 1): an `Interactive` principal with an `AtLogOn` trigger. That gives
+  `code serve-web` and the wtx PTYs a real window station and lets Credential
+  Manager logins work in the web terminal; the trade-off is that it starts at
+  logon rather than at boot. `install --headless` gives the old form instead
+  (S4U principal, `AtStartup`, session 0: runs before anyone logs in, but no
+  GUI and no Credential Manager). The launcher sits in a kill-on-close job
+  object and restarts `start.ts` itself if it exits, so `stop` ends the whole
+  tree and a crash doesn't wait for the next logon. The task doesn't start the
+  portless proxy, because a proxy in the task's session would drop your
+  desktop apps' routes; `webcode.localhost` works whenever your desktop's
+  portless proxy runs, and the Tailscale URL needs no proxy.
+  For Codex's Session 0 sandbox startup issue under `--headless`, see the
+  opt-in [service desktop repair](docs/windows-codex-sandbox.md).
 - **macOS** (`service/oxmgr.ts`): an [oxmgr](https://github.com/Vladimir-Urik/OxMgr)
   process named `webcode` (`bun add -g oxmgr`), restarted on exit and on a
   failing health check. oxmgr's daemon itself comes back at login via its

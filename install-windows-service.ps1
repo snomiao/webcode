@@ -1,11 +1,12 @@
-# Install webcode to run at boot as the current user, via a scheduled task
-# (S4U logon: runs whether or not you're logged in, no stored password).
+# Install webcode to run as the current user via a scheduled task, with no
+# stored password. By default (-Interactive 1) it runs in your desktop session
+# from logon; -Interactive 0 runs it headless (S4U, session 0) from boot.
 # Checkouts land in your ~/ws and portless certs / the `code` CLI resolve as
 # usual. Only a UAC prompt is needed — `webcode service install` elevates for you.
 #
-# Unlike a Windows service running as a user, S4U needs no password. Git/gh
-# logins from Windows Credential Manager work in the web terminal while you are
-# logged in; before your first login after a reboot they may not.
+# Unlike a Windows service running as a user, neither form needs a password.
+# Git/gh logins from Windows Credential Manager work in the web terminal in the
+# interactive form; in the headless form only while you are logged in.
 #
 # Manual use, from an elevated PowerShell:
 #   powershell -ExecutionPolicy Bypass -File install-windows-service.ps1
@@ -21,6 +22,13 @@ param(
   [string]$Base = "/webcode",
   # Publish on the tailnet via `tailscale serve` (set to 0 to keep it local).
   [int]$TailscaleServe = 1,
+  # Run in your interactive desktop session (session 1, which has a GUI and a
+  # window station) instead of S4U's session 0. `code serve-web`, the wtx PTYs
+  # and anything they launch then share your desktop, and Credential Manager
+  # logins work. The cost: an interactive session only exists once you are
+  # logged in, so the trigger becomes AtLogOn rather than AtStartup — it starts
+  # when you log in, not at boot. Set to 0 for the old headless S4U behaviour.
+  [int]$Interactive = 1,
   # The user the task runs as; `webcode service install` passes the unelevated caller.
   [string]$User = "$env:USERDOMAIN\$env:USERNAME",
   # Opt in only when using the repaired Codex runner for service sessions.
@@ -39,14 +47,18 @@ $repo = $PSScriptRoot
 
 function Stop-Webcode {
   # Ending the task kills the launcher's job (and so its whole tree). Also
-  # sweep up processes orphaned by older launchers without the job object:
-  # session-0 (task-side, never your desktop apps) webcode processes. The
-  # supervisors (`portless webcode …`, `bun start.ts`) go first, or they'd
+  # sweep up processes orphaned by older launchers without the job object.
+  # Under S4U those are session-0 only (task-side, never your desktop apps);
+  # an Interactive task shares session 1 with your desktop, so the session
+  # filter cannot tell them apart and we lean on the command-line filters
+  # below instead — both are webcode-specific (the supervisors, then anything
+  # running out of this repo), so a manual `bun run start` is fair game too.
+  # The supervisors (`portless webcode …`, `bun start.ts`) go first, or they'd
   # respawn the children as we kill them.
   Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
   $userName = $User.Split("\")[-1]
   $mine = Get-CimInstance Win32_Process |
-    Where-Object { $_.SessionId -eq 0 -and $_.ProcessId -ne $PID } |
+    Where-Object { ($Interactive -or $_.SessionId -eq 0) -and $_.ProcessId -ne $PID } |
     Where-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue).User -eq $userName }
   $supervisors = 'portless(\.exe)?"?\s+webcode\b|\bstart\.ts\b|serve\.ps1'
   $mine | Where-Object { $_.CommandLine -match $supervisors } |
@@ -74,13 +86,20 @@ $argsLine = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$lau
 if ($CodexSandboxDesktop) { $argsLine += " -CodexSandboxDesktop" }
 
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argsLine -WorkingDirectory $repo
-$trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet `
   -ExecutionTimeLimit ([TimeSpan]::Zero) `
   -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
   -MultipleInstances IgnoreNew
-$taskPrincipal = New-ScheduledTaskPrincipal -UserId $User -LogonType S4U -RunLevel Limited
+if ($Interactive) {
+  # Interactive needs a logged-on session to run in, so AtStartup would never
+  # fire; AtLogOn gives it session 1 the moment you log in.
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
+  $taskPrincipal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
+} else {
+  $trigger = New-ScheduledTaskTrigger -AtStartup
+  $taskPrincipal = New-ScheduledTaskPrincipal -UserId $User -LogonType S4U -RunLevel Limited
+}
 
 Register-ScheduledTask -TaskName $Name -Description "webcode: browser VS Code / web terminal (https://webcode.localhost$Base)" `
   -Action $action -Trigger $trigger -Settings $settings -Principal $taskPrincipal | Out-Null
