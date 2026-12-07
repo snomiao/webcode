@@ -44,6 +44,9 @@ const DEFAULTS: InstallOptions = {
   // URL prefix; also the Tailscale Serve mount (https://<host>.ts.net/webcode/).
   base: "/webcode",
   tailscaleServe: true,
+  // Windows: run in your desktop session (starts at logon) rather than
+  // headless in session 0 (starts at boot). See install-windows-service.ps1.
+  interactive: true,
 };
 
 // --- URL discovery ---------------------------------------------------------
@@ -317,6 +320,7 @@ function parseInstallOptions(args: string[]): InstallOptions {
     else if (a === "--terminal-ws-port") o.terminalWsPort = Number(value());
     else if (a === "--base") o.base = value();
     else if (a === "--no-tailscale") o.tailscaleServe = false;
+    else if (a === "--headless") o.interactive = false;
     else throw new Error(`unknown option: ${a}`);
   }
   if (!Number.isInteger(o.port) || !Number.isInteger(o.terminalWsPort)) throw new Error("ports must be integers");
@@ -334,6 +338,8 @@ function usage(): number {
       `  --terminal-ws-port <n>  wtx terminal port (default ${DEFAULTS.terminalWsPort})`,
       `  --base <path>           URL prefix / Tailscale mount (default ${DEFAULTS.base})`,
       "  --no-tailscale          don't publish on the tailnet via `tailscale serve`",
+      "  --headless              Windows: run in session 0 from boot instead of your",
+      "                          desktop session from logon (no GUI / Credential Manager)",
     ].join("\n"),
   );
   return 1;

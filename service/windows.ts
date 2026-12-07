@@ -1,7 +1,9 @@
 /**
- * Windows: a boot-time scheduled task (S4U: runs as you, no stored password)
- * rather than a Windows service, which would need your password. The task
- * runs serve.ps1; install-windows-service.ps1 registers it (needs UAC).
+ * Windows: a scheduled task that runs as you with no stored password, rather
+ * than a Windows service, which would need your password. By default it runs
+ * in your interactive desktop session from logon; `--headless` makes it an
+ * S4U task in session 0 from boot. The task runs serve.ps1;
+ * install-windows-service.ps1 registers it (needs UAC).
  */
 
 import { spawnSync } from "node:child_process";
@@ -74,7 +76,7 @@ export const windows: ServiceAdapter = {
 
   async install(o: InstallOptions) {
     return elevated(
-      ` -Port ${o.port} -TerminalWsPort ${o.terminalWsPort} -Base '${o.base}' -TailscaleServe ${o.tailscaleServe ? 1 : 0}`,
+      ` -Port ${o.port} -TerminalWsPort ${o.terminalWsPort} -Base '${o.base}' -TailscaleServe ${o.tailscaleServe ? 1 : 0} -Interactive ${o.interactive === false ? 0 : 1}`,
     );
   },
 

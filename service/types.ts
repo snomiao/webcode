@@ -26,6 +26,8 @@ export interface InstallOptions {
   terminalWsPort: number;
   base: string;
   tailscaleServe: boolean;
+  /** Windows only: interactive desktop session at logon (default) vs. headless S4U at boot. */
+  interactive?: boolean;
 }
 
 export interface ServiceAdapter {
