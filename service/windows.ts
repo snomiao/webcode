@@ -10,11 +10,23 @@ import type { InstallOptions, ServiceAdapter, ServiceConfig, ServiceStatus } fro
 import { LOG, REPO, run, SERVICE, sleep } from "./util";
 
 async function taskState(): Promise<string | null> {
-  const { code, out } = await run("schtasks.exe", ["/query", "/tn", SERVICE, "/fo", "csv", "/nh"]);
-  if (code !== 0) return null;
-  // e.g. "\webcode","N/A","Running"
-  const first = out.split(/\r?\n/)[0] ?? "";
-  return /"([^"]*)"\s*$/.exec(first)?.[1] ?? "Unknown";
+  // NOT `schtasks /query`: it prints the state in the system locale, so on a
+  // ja-JP host the last CSV column is "実行中" / "準備完了" and every
+  // comparison against "Running" / "Ready" below silently fails. Measured
+  // 2026-09-30: `webcode serve stop` never issued /end (the task kept running)
+  // and `webcode serve start` reported "Task did not start" for a task that
+  // had in fact started. The scheduler's COM object reports TASK_STATE as an
+  // enum instead, which carries no locale.
+  const script =
+    "$ErrorActionPreference='Stop'; " +
+    "try { $s = New-Object -ComObject Schedule.Service; $s.Connect(); " +
+    `$t = $s.GetFolder('\\').GetTask('${SERVICE}'); ` +
+    "switch ($t.State) { 1 {'Disabled'} 2 {'Queued'} 3 {'Ready'} 4 {'Running'} default {'Unknown'} } } " +
+    "catch { 'NotInstalled' }";
+  const { code, out } = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+  const state = out.trim();
+  if (code !== 0 || !state || state === "NotInstalled") return null;
+  return state;
 }
 
 async function waitForState(want: string, timeoutMs = 30_000): Promise<string | null> {
