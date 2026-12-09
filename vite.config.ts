@@ -36,7 +36,10 @@ export default defineConfig({
   // an embedded dev tool — it runs purely on the system/default process env,
   // and provisioned worktrees get their own `.env.local` via provision.ts.
   envDir: path.join(HERE, "no-env"),
+  // Reached through `tailscale serve` (https://<host>.<tailnet>.ts.net/webcode/); bound to 127.0.0.1 only.
+  preview: { allowedHosts: [".ts.net"] },
   server: {
+    allowedHosts: [".ts.net"],
     host: "127.0.0.1",
     port: 3001,
     strictPort: true,
