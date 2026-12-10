@@ -2,6 +2,8 @@ import { appBase } from "./server-base";
 import { legacyRepoRedirect } from "./repo-route";
 import os from "node:os";
 import path from "node:path";
+import http from "node:http";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type ViteDevServer } from "vite";
 import react from "@vitejs/plugin-react";
@@ -161,6 +163,104 @@ function installGateway(
       next();
     });
   }
+
+  server.middlewares.use(async (req, res, next) => {
+    if (req.method !== "GET") return next();
+    const rawUrl = req.url ?? "/";
+    const url = new URL(rawUrl, "http://localhost");
+    if (url.pathname !== `${appBase}_vscode/`) return next();
+    const fwdHeaders: Record<string, string | string[]> = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v !== undefined && k.toLowerCase() !== "accept-encoding") fwdHeaders[k] = v;
+    }
+    if (!fwdHeaders["x-forwarded-proto"]) fwdHeaders["x-forwarded-proto"] = "https";
+    http.get(`http://127.0.0.1:9999${rawUrl}`, { headers: fwdHeaders }, (up) => {
+      if (up.statusCode !== 200 || !String(up.headers["content-type"] || "").includes("text/html")) {
+        up.resume();
+        return next();
+      }
+      const chunks: Buffer[] = [];
+      up.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      up.on("end", () => {
+        let html = Buffer.concat(chunks).toString("utf8");
+        html = html.replace("vscode-startup-fallback-reveal 0s linear 10s forwards", "vscode-startup-fallback-reveal 0s linear 60s forwards");
+        const buf = Buffer.from(html, "utf8");
+        const headers: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(up.headers)) {
+          if (v !== undefined && k.toLowerCase() !== "content-length" && k.toLowerCase() !== "content-encoding") {
+            headers[k] = v;
+          }
+        }
+        headers["content-length"] = String(buf.length);
+        res.writeHead(200, headers);
+        res.end(buf);
+      });
+    }).on("error", () => next());
+  });
+
+  // Compress and cache immutable /_vscode/static/* assets (workbench.js is ~26MB raw,
+  // which otherwise exceeds VS Code's 10s startup fallback over Tailscale WAN).
+  type CachedStatic = { contentType: string; raw: Buffer; gz: Buffer; br: Buffer };
+  const vscodeStaticCache = new Map<string, CachedStatic>();
+  const vscodeStaticInflight = new Map<string, Promise<CachedStatic | null>>();
+  const fetchVscodeStatic = (reqUrl: string): Promise<CachedStatic | null> => {
+    const cached = vscodeStaticCache.get(reqUrl);
+    if (cached) return Promise.resolve(cached);
+    const existing = vscodeStaticInflight.get(reqUrl);
+    if (existing) return existing;
+    const p = new Promise<CachedStatic | null>((resolve) => {
+      const req = http.get(`http://127.0.0.1:9999${reqUrl}`, (up) => {
+        if (up.statusCode !== 200) {
+          up.resume();
+          return resolve(null);
+        }
+        const chunks: Buffer[] = [];
+        up.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        up.on("end", () => {
+          try {
+            const raw = Buffer.concat(chunks);
+            const entry: CachedStatic = {
+              contentType: String(up.headers["content-type"] || "application/octet-stream"),
+              raw,
+              gz: zlib.gzipSync(raw, { level: 6 }),
+              br: zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }),
+            };
+            if (vscodeStaticCache.size < 200) vscodeStaticCache.set(reqUrl, entry);
+            resolve(entry);
+          } catch {
+            resolve(null);
+          }
+        });
+        up.on("error", () => resolve(null));
+      });
+      req.setTimeout(15_000, () => { req.destroy(); resolve(null); });
+      req.on("error", () => resolve(null));
+    }).finally(() => vscodeStaticInflight.delete(reqUrl));
+    vscodeStaticInflight.set(reqUrl, p);
+    return p;
+  };
+  server.middlewares.use(async (req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") return next();
+    const rawUrl = req.url ?? "/";
+    const url = new URL(rawUrl, "http://localhost");
+    if (!url.pathname.startsWith(`${appBase}_vscode/`) || !/\/static\/.*\.(?:js|css|json|svg|map|wasm|ttf|woff2?)$/i.test(url.pathname)) {
+      return next();
+    }
+    const entry = await fetchVscodeStatic(rawUrl);
+    if (!entry) return next();
+    const ae = String(req.headers["accept-encoding"] || "");
+    let body = entry.raw;
+    let enc = "";
+    if (ae.includes("br")) { body = entry.br; enc = "br"; }
+    else if (ae.includes("gzip")) { body = entry.gz; enc = "gzip"; }
+    res.statusCode = 200;
+    res.setHeader("Content-Type", entry.contentType);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.setHeader("Vary", "Accept-Encoding");
+    if (enc) res.setHeader("Content-Encoding", enc);
+    res.setHeader("Content-Length", String(body.length));
+    res.end(req.method === "HEAD" ? undefined : body);
+  });
 
   server.middlewares.use(`${appBase}__config`, (_req, res) => {
     res.setHeader("Content-Type", "application/json");
