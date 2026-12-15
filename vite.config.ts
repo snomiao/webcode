@@ -15,6 +15,13 @@ import {
   statusOf,
   watchStatus,
 } from "./provision";
+import {
+  VSCODE_PORT,
+  getVscodeStatus,
+  startVscodeServer,
+  stopVscodeServer,
+} from "./vscode-server";
+import { getSystemStats } from "./system-stats";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -49,7 +56,7 @@ export default defineConfig({
     hmr: process.env.WEBCODE_HMR === "1",
     proxy: {
       [`${appBase}_vscode/`]: {
-        target: "http://127.0.0.1:9999",
+        target: `http://127.0.0.1:${VSCODE_PORT}`,
         ws: true,
       },
       [`${appBase}_wtx/`]: {
@@ -174,6 +181,60 @@ function installGateway(
         wsRoot: path.join(os.homedir(), "ws"),
       }),
     );
+  });
+
+  // Lazy VS Code lifecycle API:
+  //   GET  /api/vscode/status -> { running, starting, managed, port }
+  //   POST /api/vscode/start  -> start `code serve-web` on demand, wait until listening
+  //   POST /api/vscode/stop   -> stop the managed `code serve-web` process tree
+  server.middlewares.use(`${appBase}api/vscode/`, async (req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.statusCode = status;
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("Cache-Control", "no-store");
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const url = new URL(req.url ?? "", "http://localhost");
+      const action = url.pathname
+        .replace(new RegExp(`^(${appBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|/)?api/vscode/`), "")
+        .replace(/^\/+/, "");
+      if (action === "status" && req.method === "GET") {
+        return json(200, await getVscodeStatus());
+      }
+      if (action === "start" && req.method === "POST") {
+        const result = await startVscodeServer();
+        return json(result.ok ? 200 : 502, result);
+      }
+      if (action === "stop" && req.method === "POST") {
+        const result = await stopVscodeServer();
+        return json(result.ok ? 200 : 500, result);
+      }
+      return json(404, { ok: false, error: "expected GET /api/vscode/status or POST /api/vscode/start|stop" });
+    } catch (e) {
+      return json(500, { ok: false, error: String(e) });
+    }
+  });
+
+  server.httpServer?.once("close", () => {
+    void stopVscodeServer();
+  });
+
+  // Host resource usage (CPU, RAM, Swap, Disk) for high-usage status bar warnings.
+  server.middlewares.use(`${appBase}api/system/stats`, async (req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method !== "GET") {
+      res.statusCode = 405;
+      res.end(JSON.stringify({ error: "method not allowed" }));
+      return;
+    }
+    try {
+      res.end(JSON.stringify(await getSystemStats()));
+    } catch (e) {
+      res.statusCode = 500;
+      res.end(JSON.stringify({ error: String(e) }));
+    }
   });
 
   // GET  /api/repo/<owner>/<repo>/tree/<branch>          -> provision
