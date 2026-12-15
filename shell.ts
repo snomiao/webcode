@@ -451,19 +451,167 @@ function offerRecovery(
   });
 }
 
+let activeFolder = "";
+let activeFrame: HTMLIFrameElement | null = null;
+let activeMsg: HTMLElement | null = null;
+let vscodeVisible = false;
+let vscodeLoaded = false;
+let vscodeStarting = false;
+let messageBridgeReady = false;
+
+function postToTerminal(payload: Record<string, unknown>) {
+  const term = document.getElementById("term") as HTMLIFrameElement | null;
+  term?.contentWindow?.postMessage(payload, location.origin);
+}
+
+function notifyPanelState() {
+  postToTerminal({
+    type: "webcode:vscode-panel",
+    visible: vscodeVisible,
+    starting: vscodeStarting,
+    split: SPLIT,
+  });
+}
+
+async function showVscodePane() {
+  if (!activeFrame || !activeFolder) return;
+  const panes = document.getElementById("panes") as HTMLDivElement;
+  const divider = document.getElementById("divider") as HTMLDivElement;
+  const vscodePane = document.getElementById("vscode-pane") as HTMLDivElement;
+  const vscodeStatus = document.getElementById("vscode-status") as HTMLDivElement;
+
+  vscodeVisible = true;
+  vscodePane.hidden = false;
+  if (SPLIT) {
+    divider.hidden = false;
+    panes.classList.add("split");
+  }
+  if (activeMsg) activeMsg.hidden = true;
+  notifyPanelState();
+
+  if (vscodeLoaded && activeFrame.src && activeFrame.src !== "about:blank") {
+    vscodeStatus.hidden = true;
+    activeFrame.hidden = false;
+    return;
+  }
+  if (vscodeStarting) return;
+
+  vscodeStarting = true;
+  vscodeStatus.innerHTML = "Starting VS Code…";
+  vscodeStatus.hidden = false;
+  activeFrame.hidden = true;
+  notifyPanelState();
+
+  try {
+    const res = await fetch(appPath("api/vscode/start"), { method: "POST" });
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (!vscodeVisible) {
+      // User hid the pane while VS Code was starting; keep iframe unloaded
+      // until they click Show again, and refresh status bar so the running
+      // warning appears immediately.
+      postToTerminal({ type: "webcode:vscode-status-refresh" });
+      return;
+    }
+    const targetUrl = appPath(`_vscode/?folder=${encodeURIComponent(toVscodePath(activeFolder))}`);
+    vscodeStatus.innerHTML = "Loading VS Code…";
+    activeFrame.addEventListener(
+      "load",
+      () => {
+        vscodeStatus.hidden = true;
+      },
+      { once: true },
+    );
+    activeFrame.src = targetUrl;
+    activeFrame.hidden = false;
+    vscodeLoaded = true;
+    postToTerminal({ type: "webcode:vscode-status-refresh" });
+  } catch (e) {
+    vscodeStatus.innerHTML =
+      `<strong>Could not start VS Code</strong>` +
+      `<pre>${esc(e instanceof Error ? e.message : String(e))}</pre>` +
+      `<div style="display:flex;gap:.5rem">` +
+      `<button id="vscode-retry">Retry</button>` +
+      (SPLIT ? `<button id="vscode-close">Hide panel</button>` : "") +
+      `</div>`;
+    vscodeStatus.querySelector("#vscode-retry")?.addEventListener("click", () => {
+      void showVscodePane();
+    });
+    vscodeStatus.querySelector("#vscode-close")?.addEventListener("click", () => {
+      hideVscodePane(false);
+    });
+  } finally {
+    vscodeStarting = false;
+    notifyPanelState();
+  }
+}
+
+function hideVscodePane(unload: boolean) {
+  const panes = document.getElementById("panes") as HTMLDivElement;
+  const divider = document.getElementById("divider") as HTMLDivElement;
+  const vscodePane = document.getElementById("vscode-pane") as HTMLDivElement;
+  const vscodeStatus = document.getElementById("vscode-status") as HTMLDivElement;
+
+  vscodeVisible = false;
+  vscodePane.hidden = true;
+  divider.hidden = true;
+  panes.classList.remove("split");
+  vscodeStatus.hidden = true;
+  if (unload && activeFrame) {
+    activeFrame.src = "about:blank";
+    activeFrame.hidden = true;
+    vscodeLoaded = false;
+  }
+  notifyPanelState();
+}
+
+function installMessageBridge() {
+  if (messageBridgeReady) return;
+  messageBridgeReady = true;
+  window.addEventListener("message", (ev) => {
+    if (ev.origin !== location.origin) return;
+    const msg = ev.data as { type?: string } | null;
+    if (!msg || typeof msg.type !== "string") return;
+    if (msg.type === "webcode:term-ready") {
+      notifyPanelState();
+    } else if (msg.type === "webcode:vscode-show") {
+      void showVscodePane();
+    } else if (msg.type === "webcode:vscode-hide") {
+      hideVscodePane(false);
+    } else if (msg.type === "webcode:vscode-stopped") {
+      hideVscodePane(true);
+    }
+  });
+}
+
 function openVscode(
   frame: HTMLIFrameElement,
   msg: HTMLElement,
   folder: string,
 ) {
-  frame.src = appPath(`_vscode/?folder=${encodeURIComponent(toVscodePath(folder))}`);
-  frame.hidden = false;
-  frame.addEventListener("load", () => (msg.hidden = true), { once: true });
-  if (SPLIT) openTerminal();
+  activeFolder = folder;
+  activeFrame = frame;
+  activeMsg = msg;
+  installMessageBridge();
+
+  if (SPLIT) {
+    // Default (?ui=both): show only the terminal full-width; keep the
+    // right-side VS Code panel hidden and unloaded until the user clicks
+    // "Show VS Code" in the status bar.
+    msg.hidden = true;
+    openTerminal();
+    return;
+  }
+
+  // Explicit `?ui=vscode`: start and show VS Code immediately.
+  void showVscodePane();
 }
 
 const SPLIT_KEY = "webcode.split";
 const SPLIT_DEFAULT = 40;
+let dividerWired = false;
 
 /**
  * Split mode: load the terminal page into the left pane and wire the divider.
@@ -477,7 +625,9 @@ function openTerminal() {
   const rel = repoPathFromLocation();
   term.src = appPath(`terminal.html${rel ? `?repo=${encodeURIComponent(rel)}` : ""}`);
   term.hidden = false;
-  divider.hidden = false;
+
+  if (dividerWired) return;
+  dividerWired = true;
 
   const panes = document.getElementById("panes") as HTMLDivElement;
   const setSplit = (pct: number) => {

@@ -1,10 +1,11 @@
 /**
  * Launcher for the web-code lab.
  *
- *  1. spawn `code serve-web` on :9999 with base path /_vscode/
- *  2. spawn the vite shell (and its VS Code/wtx reverse proxies): the built
+ *  1. spawn the vite shell (and its VS Code/wtx reverse proxies): the built
  *     bundle via `vite preview` by default, or the dev server with HMR when
- *     run with `--dev`
+ *     run with `--dev`. `code serve-web` on :9999 is started lazily on demand
+ *     by the gateway when a user clicks to show VS Code.
+ *  2. spawn the wtx PTY WebSocket server
  *
  * Run with `portless webcode bun start.ts` for
  * https://webcode.localhost/gh/<owner>/<repo>/tree/<branch>.
@@ -13,7 +14,6 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,14 +22,9 @@ import { serveMounts } from "./repo-route";
 import { findTailscale } from "./find-tailscale";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const VSCODE_PORT = 9999;
-const VSCODE_BASE = `${appBase}_vscode/`;
 const SHELL_PORT = Number(process.env.PORT || 3001);
 // `--dev` (or WEBCODE_DEV=1): vite dev server + HMR instead of the built shell.
 const DEV = process.argv.includes("--dev") || process.env.WEBCODE_DEV === "1";
-// Lab-local server data dir so we can pre-seed settings (and not pollute
-// the user's global ~/.vscode-server).
-const VSCODE_DATA_DIR = path.join(HERE, ".vscode-serve-web");
 // Opt-in Tailscale Serve: publish the shell on the tailnet at
 //   https://<machine>.<tailnet>.ts.net<appBase>
 // mounted at appBase so nothing else on the tailnet origin is claimed. Opt-in
@@ -54,60 +49,6 @@ const MAX_BACKOFF_MS = 30_000;
 // next death restarts the backoff from zero rather than counting as part of
 // a crash loop.
 const STABLE_MS = 10_000;
-
-/**
- * Locate the `code-server` binary from the VS Code CLI serve-web cache.
- * VS Code 1.132+ split the serve-web binary out from the main `code` shell
- * script — it's no longer `code serve-web` but `code-server` at:
- *   ~/.vscode/cli/serve-web/<version>/bin/code-server   (macOS)
- *   ~/.codehost/vscode/<version>/code                    (legacy codehost)
- * Falls back to the legacy `code serve-web` shell command if needed.
- * Returns `{ cmd, isLegacy }` — legacy needs `[serve-web, ...args]`, the new
- * code-server binary takes the serve-web flags directly.
- */
-function findCodeServer(): { cmd: string; legacy: boolean } {
-  const serveWebDir = path.join(os.homedir(), ".vscode", "cli", "serve-web");
-  const lruPath = path.join(serveWebDir, "lru.json");
-  let versions: string[] = [];
-  try {
-    versions = JSON.parse(readFileSync(lruPath, "utf-8"));
-  } catch { /* ok */ }
-  for (const ver of versions) {
-    const bin = path.join(serveWebDir, ver, "bin", "code-server");
-    if (existsSync(bin)) return { cmd: bin, legacy: false };
-  }
-  const codehostDir = path.join(os.homedir(), ".codehost", "vscode");
-  try {
-    for (const ver of readdirSync(codehostDir)) {
-      const bin = path.join(codehostDir, ver, "code");
-      if (existsSync(bin)) return { cmd: bin, legacy: true };
-    }
-  } catch { /* not present */ }
-  return { cmd: "code", legacy: true };
-}
-
-/**
- * Pre-seed VS Code's User settings for the embedded serve-web instance.
- * Workspace Trust is disabled so opening a folder via `?folder=` shows the
- * file tree immediately instead of starting in restricted mode (which
- * otherwise leaves the Explorer empty until you click "Trust"). This is an
- * embedded, single-user dev tool, so the trust gate adds only friction.
- */
-function seedVscodeSettings(): void {
-  const userDir = path.join(VSCODE_DATA_DIR, "data", "User");
-  mkdirSync(userDir, { recursive: true });
-  writeFileSync(
-    path.join(userDir, "settings.json"),
-    JSON.stringify(
-      {
-        "security.workspace.trust.enabled": false,
-        "workbench.startupEditor": "none",
-      },
-      null,
-      2,
-    ),
-  );
-}
 
 // On Windows, `code`/`bun`/`bunx` resolve to .cmd/.bat shims that Node's
 // spawn can't exec directly — it needs a shell. Harmless on Unix.
@@ -226,17 +167,9 @@ async function tailscaleServeDown(bin: string): Promise<void> {
 }
 
 async function main() {
-  // 1. VS Code web server
-  seedVscodeSettings();
-  const { cmd: codeServerBin, legacy } = findCodeServer();
-  const codeServerArgs = legacy
-    ? ["serve-web", "--host", "127.0.0.1", "--port", String(VSCODE_PORT), "--server-base-path", VSCODE_BASE, "--server-data-dir", VSCODE_DATA_DIR, "--without-connection-token", "--accept-server-license-terms"]
-    : ["--host", "127.0.0.1", "--port", String(VSCODE_PORT), "--server-base-path", VSCODE_BASE, "--server-data-dir", VSCODE_DATA_DIR, "--without-connection-token", "--accept-server-license-terms"];
-  supervise(
-    codeServerBin,
-    codeServerArgs,
-    "code serve-web",
-  );
+  // VS Code (`code serve-web`) is NOT started eagerly here — the vite gateway
+  // spawns it lazily on demand via POST /api/vscode/start when the user clicks
+  // to show VS Code.
 
   // Vite only answers Host headers it allows. Behind Tailscale Serve requests
   // carry this machine's tailnet name, so allow exactly that one (unless the
