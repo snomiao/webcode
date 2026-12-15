@@ -24,9 +24,8 @@
  * inject options or escape `~/ws`.
  */
 
-import watcher from "@parcel/watcher";
 import { execFile, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, rename } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -231,7 +230,7 @@ function runStreaming(
 /** Read ahead/behind/dirty for a worktree (assumes it is a git dir). */
 async function readStatus(dir: string): Promise<GitStatus> {
   // porcelain=v2 --branch gives `# branch.*` headers + entries.
-  const { stdout } = await git(dir, ["status", "--porcelain=v2", "--branch"]);
+  const { stdout } = await git(dir, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uno"]);
   let branch = "";
   let head = "";
   let ahead = 0;
@@ -285,22 +284,16 @@ export type StatusEvent = { activity: boolean; status?: GitStatus };
 
 type WatchEntry = {
   subscribers: Set<(e: StatusEvent) => void>;
-  last?: GitStatus;
+  refresh?: () => void;
   teardown: () => Promise<void>;
 };
 const watches = new Map<string, WatchEntry>();
 
-/**
- * Subscribe to live git status for `spec`'s worktree. `onChange` fires with a
- * fresh `GitStatus` whenever the working tree or index may have changed (and
- * immediately with the last-known status, if any). Native recursive watch via
- * @parcel/watcher (FSEvents / inotify / ReadDirectoryChangesW); node_modules
- * and `.git/objects` churn are ignored, but `.git/index` & `.git/HEAD` are
- * watched so stage/commit/checkout transitions are caught; bursts are
- * debounced before the (fast) `git status`. Returns an unsubscribe fn; the
- * underlying watcher is shared and only torn down when the last subscriber
- * leaves. Best-effort: errors are swallowed.
- */
+export function refreshStatus(spec: RepoSpec) {
+  watches.get(folderFor(spec))?.refresh?.();
+}
+
+// Share shallow watches across tabs. Never enumerate the worktree or Git objects.
 export async function watchStatus(
   spec: RepoSpec,
   onChange: (e: StatusEvent) => void,
@@ -309,17 +302,21 @@ export async function watchStatus(
   let entry = watches.get(folder);
 
   if (!entry) {
-    // Register synchronously (before the async subscribe) so a second
-    // concurrent caller joins this entry instead of creating a rival watcher.
     const subscribers = new Set<(e: StatusEvent) => void>();
     entry = { subscribers, teardown: async () => {} };
     watches.set(folder, entry);
 
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let reading = false;
+    let queued = false;
     let lastKey = "";
     let pendingWorkingTree = false; // did a non-.git file change this burst?
     const schedule = (workingTree: boolean) => {
       if (workingTree) pendingWorkingTree = true;
+      if (reading) {
+        queued = true;
+        return;
+      }
       // .git-only events (VS Code git polling) must not extend the debounce
       // window if a timer is already running — otherwise the timer never
       // settles and the spinner never fires. Working-tree events always
@@ -328,60 +325,66 @@ export async function watchStatus(
         if (timer) clearTimeout(timer);
         timer = setTimeout(async () => {
           timer = null;
+          reading = true;
           const activity = pendingWorkingTree;
           pendingWorkingTree = false;
           try {
             const status = await readStatus(folder);
             const key = JSON.stringify(status);
             const changed = key !== lastKey;
-            if (changed) {
-              lastKey = key;
-              entry!.last = status;
-            }
+            if (changed) lastKey = key;
             // Stay silent when neither the working tree nor the status moved.
             if (!activity && !changed) return;
             for (const cb of subscribers)
               cb({ activity, status: changed ? status : undefined });
           } catch {
             // worktree vanished mid-watch, or a transient git lock — ignore
+          } finally {
+            reading = false;
+            if (queued && subscribers.size) {
+              queued = false;
+              schedule(false);
+            }
           }
         }, 300);
       }
     };
+    entry.refresh = () => schedule(false);
+    const handles: FSWatcher[] = [];
+    const observe = (dir: string, changed: (name: string | null) => void) => {
+      try {
+        const handle = watch(dir, { recursive: false }, (_, name) => changed(name));
+        handle.on("error", () => handle.close());
+        handles.push(handle);
+      } catch {
+        // Missing metadata or exhausted watch handles: explicit refresh still works.
+      }
+    };
+    observe(folder, name => {
+      if (name !== ".git" && name !== "node_modules") schedule(true);
+    });
     try {
-      const sub = await watcher.subscribe(
-        folder,
-        (err, events) => {
-          if (err) return;
-          // A change outside .git is a real edit (spins the title); .git-only
-          // bursts still recompute status but don't spin.
-          const workingTree = events.some(
-            (e) => !/[\\/]\.git[\\/]/.test(e.path),
-          );
-          schedule(workingTree);
-        },
-        {
-          ignore: [
-            "**/node_modules/**",
-            "**/.git/objects/**",
-            "**/.git/lfs/**",
-          ],
-        },
-      );
-      entry.teardown = async () => {
-        if (timer) clearTimeout(timer);
-        await sub.unsubscribe();
-      };
+      const dotGit = path.join(folder, ".git");
+      const dir = statSync(dotGit).isDirectory() ? dotGit
+        : path.resolve(folder, readFileSync(dotGit, "utf8").replace(/^gitdir: /, "").trim());
+      observe(dir, name => {
+        if (!name || ["index", "HEAD", "FETCH_HEAD", "packed-refs", "config"].includes(name))
+          schedule(false);
+      });
+      observe(path.join(dir, "logs"), name => {
+        if (!name || name === "HEAD") schedule(false);
+      });
     } catch {
-      // watcher unavailable — drop the entry so a later call can retry
-      watches.delete(folder);
-      throw new Error("watch unavailable");
+      // Worktree disappeared during subscription.
     }
+    entry.teardown = async () => {
+      if (timer) clearTimeout(timer);
+      for (const handle of handles) handle.close();
+    };
   }
 
   entry.subscribers.add(onChange);
-  // Hand the newcomer current state at once (no `activity` → no spurious spin).
-  if (entry.last) onChange({ activity: false, status: entry.last });
+  // Both transports already sent a fresh snapshot before subscribing.
 
   return async () => {
     const e = watches.get(folder);

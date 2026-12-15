@@ -15,7 +15,7 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { WTx } from "./lib/wtx/lib/wtx-react/src";
-import { progressView, provisionFromLocation, type Config } from "./provision-client";
+import { progressView, provisionFromLocation, type Config, type GitStatus, watchStatusLive } from "./provision-client";
 
 interface VscodeStatusResponse {
   running: boolean;
@@ -142,7 +142,31 @@ const STATUS_BTN_STYLE = {
   cursor: "pointer",
 } as const;
 
-function TerminalApp({ cwd }: { cwd: string }) {
+function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
+  const [git, setGit] = useState<GitStatus>();
+  useEffect(() => {
+    if (!rel) return;
+    // Embedded terminals receive the shell's subscription via postMessage.
+    const stop = window.parent === window
+      ? watchStatusLive(rel, event => { if (event.status) setGit(event.status); })
+      : undefined;
+    // Catch edits below the shallow watch after commands and on return.
+    const refresh = () => {
+      void fetch(appPath("api/watch/" + rel + "?refresh"), { method: "POST" }).catch(() => {});
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Enter" && !event.repeat) refresh();
+    };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      stop?.();
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [rel]);
+  const branch = git?.branch === "(detached)" ? git.head.slice(0, 8) : git?.branch;
+
   const hostRef = useRef<HTMLDivElement>(null);
   const [slot, setSlot] = useState<HTMLDivElement | null>(null);
   const [vscodeRunning, setVscodeRunning] = useState(false);
@@ -212,9 +236,12 @@ function TerminalApp({ cwd }: { cwd: string }) {
         visible?: boolean;
         starting?: boolean;
         split?: boolean;
+        git?: GitStatus;
       } | null;
       if (!data || typeof data.type !== "string") return;
-      if (data.type === "webcode:vscode-panel") {
+      if (data.type === "webcode:git" && ev.source === window.parent && data.git) {
+        setGit(data.git);
+      } else if (data.type === "webcode:vscode-panel") {
         setInSplitShell(Boolean(data.split));
         setPanelVisible(Boolean(data.visible));
         setPanelStarting(Boolean(data.starting));
@@ -305,6 +332,19 @@ function TerminalApp({ cwd }: { cwd: string }) {
       {slot &&
         createPortal(
           <>
+            {git && branch && (
+              <span
+                data-testid="git-status"
+                title={["Git", branch, git.head, git.dirty ? "Tracked changes" : "Tracked files clean",
+                  git.hasUpstream ? git.ahead + " ahead, " + git.behind + " behind" : "No upstream"].join(" · ")}
+                style={{ display: "flex", gap: 4, whiteSpace: "nowrap", color: git.dirty ? "#e5ba72" : undefined }}
+              >
+                <span style={{ maxWidth: "14vw", overflow: "hidden", textOverflow: "ellipsis" }}>⎇ {branch}</span>
+                {git.dirty && "*"}
+                {git.ahead > 0 && "↑" + git.ahead}
+                {git.behind > 0 && "↓" + git.behind}
+              </span>
+            )}
             {latestStats && (
               <span
                 data-testid="system-usage-status"
@@ -459,7 +499,7 @@ async function main() {
   status.hidden = true;
   root.render(
     <StrictMode>
-      <TerminalApp cwd={cwd} />
+      <TerminalApp cwd={cwd} rel={rel} />
     </StrictMode>,
   );
 }

@@ -235,7 +235,7 @@ document.addEventListener("visibilitychange", () => {
 
 /**
  * Keep the title live: subscribe to the worktree's status (over the
- * shared-worker WebSocket, multiplexed across all tabs). Any filesystem change
+ * shared-worker WebSocket, multiplexed across all tabs). Observed root file activity
  * spins the title; git status changes update the settled flags. Works while
  * backgrounded, so the title is a Slack-style at-a-glance indicator.
  */
@@ -246,7 +246,10 @@ function liveTitle(rel: string) {
   // stuck on "Provisioning…".)
   try {
     watchStatusLive(rel, (ev) => {
-      if (ev.status) TS.git = ev.status;
+      if (ev.status) {
+        TS.git = ev.status;
+        postToTerminal({ type: "webcode:git", git: TS.git });
+      }
       if (ev.presence != null) {
         // We're a duplicate when another tab is the canonical (primary) one.
         const isDup =
@@ -575,6 +578,7 @@ function installMessageBridge() {
     const msg = ev.data as { type?: string } | null;
     if (!msg || typeof msg.type !== "string") return;
     if (msg.type === "webcode:term-ready") {
+      if (TS.git) postToTerminal({ type: "webcode:git", git: TS.git });
       notifyPanelState();
     } else if (msg.type === "webcode:vscode-show") {
       void showVscodePane();

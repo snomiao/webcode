@@ -13,6 +13,7 @@ import {
   parseSpec,
   provision,
   statusOf,
+  refreshStatus,
   watchStatus,
 } from "./provision";
 import {
@@ -319,6 +320,11 @@ function installGateway(
       res.statusCode = 400;
       return res.end("expected /api/watch/<owner>/<repo>/tree/<branch>");
     }
+    if (req.method === "POST" && url.searchParams.has("refresh")) {
+      refreshStatus(spec);
+      res.statusCode = 204;
+      return res.end();
+    }
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -334,7 +340,7 @@ function installGateway(
 
     let stop: (() => Promise<void>) | null = null;
     try {
-      stop = await watchStatus(spec, send);
+      stop = await watchStatus(spec, event => { if (event.status) send(event.status); });
     } catch {
       // worktree not provisioned yet / watcher unavailable — the client
       // still has the initial snapshot (or none) and simply gets no live
