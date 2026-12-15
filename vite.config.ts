@@ -1,3 +1,4 @@
+import { publishPlugins } from "./scripts/publish-plugins";
 import { appBase } from "./server-base";
 import { legacyRepoRedirect } from "./repo-route";
 import os from "node:os";
@@ -80,6 +81,7 @@ export default defineConfig({
   },
   plugins: [
     react(),
+    { name: "webcode-status-plugins", apply: "build", writeBundle: options => publishPlugins(options.dir) },
     {
       name: "web-code-shell",
       // Same gateway (API, status socket) on the dev server (`start.ts

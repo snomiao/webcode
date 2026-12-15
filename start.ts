@@ -124,7 +124,7 @@ function buildStamp(): string {
         return /\.(tsx?|html|css|json|lock)$/.test(e.name) ? [rel] : [];
       })
       .sort();
-  for (const rel of [...files(".", false), ...files(path.join("lib", "wtx", "lib", "wtx-react", "src"), true)]) {
+  for (const rel of [...files(".", false), ...files("plugins", true), ...files(path.join("lib", "wtx", "lib", "wtx-react", "src"), true)]) {
     hash.update(`${rel}\0`).update(readFileSync(path.join(HERE, rel))).update("\0");
   }
   return hash.digest("hex");

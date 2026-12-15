@@ -8,6 +8,7 @@
  * bottom status bar, immediately to the left of the "Restart terminal" button.
  */
 
+import { StatusPlugins } from "./status-plugins";
 import { appPath } from "./app-base";
 
 import "@xterm/xterm/css/xterm.css";
@@ -165,8 +166,6 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
       window.removeEventListener("keydown", onKey, true);
     };
   }, [rel]);
-  const branch = git?.branch === "(detached)" ? git.head.slice(0, 8) : git?.branch;
-
   const hostRef = useRef<HTMLDivElement>(null);
   const [slot, setSlot] = useState<HTMLDivElement | null>(null);
   const [vscodeRunning, setVscodeRunning] = useState(false);
@@ -332,19 +331,7 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
       {slot &&
         createPortal(
           <>
-            {git && branch && (
-              <span
-                data-testid="git-status"
-                title={["Git", branch, git.head, git.dirty ? "Tracked changes" : "Tracked files clean",
-                  git.hasUpstream ? git.ahead + " ahead, " + git.behind + " behind" : "No upstream"].join(" · ")}
-                style={{ display: "flex", gap: 4, whiteSpace: "nowrap", color: git.dirty ? "#e5ba72" : undefined }}
-              >
-                <span style={{ maxWidth: "14vw", overflow: "hidden", textOverflow: "ellipsis" }}>⎇ {branch}</span>
-                {git.dirty && "*"}
-                {git.ahead > 0 && "↑" + git.ahead}
-                {git.behind > 0 && "↓" + git.behind}
-              </span>
-            )}
+            {rel && <StatusPlugins git={git} rel={rel} />}
             {latestStats && (
               <span
                 data-testid="system-usage-status"

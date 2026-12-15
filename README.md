@@ -101,6 +101,28 @@ The service is platform-specific (adapters in `service/`):
   LaunchAgent (`oxmgr service install`; `install` warns if it's missing).
   Logs are oxmgr's, under `~/Library/Application Support/oxmgr/logs/`.
 
+## Terminal status plugins
+
+Edit a TypeScript plugin such as `plugins/git.ts`, run `bun run plugins` from the Webcode
+checkout, then click **Reload status plugins** in one terminal status bar.
+Open tabs on the same origin and mount reload their plugins together.
+This leaves terminal sessions running. Tabs opened before plugin support
+need one page refresh. Changes to the server's Git data require a gateway
+restart.
+
+List compiled filenames such as `git.js` in `plugins/status.json`. Both the full
+build and plugin-only publish compile the matching TypeScript sources.
+Use the `StatusContext` type from `status-plugins.tsx`.
+Each default export receives `{ git, rel }` and returns a detached HTMLElement
+or null. Git can be undefined before the first snapshot. Webcode replaces
+the elements on each update. Keep renderers synchronous and free of global
+listeners, timers and network requests. Plugins run with the page's privileges.
+
+The Git plugin shows the first changed submodule, or the first configured
+one when all are clean. Hover over its path for the full list. An asterisk
+indicates a tracked change. Untracked files are excluded. Submodule status
+comes from the parent Git read, with no additional watchers.
+
 ## URL and provisioning
 
 The canonical path is:
