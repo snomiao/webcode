@@ -276,6 +276,9 @@ const dupChan =
 dupChan?.addEventListener("message", (e) => {
   if (e.data?.type === "close-others" && e.data.keepName !== window.name) {
     window.close();
+    // Browsers block window.close() on user-opened tabs; blanking the page
+    // tears down its iframes/workers immediately and clears duplicate presence.
+    setTimeout(() => location.replace("about:blank"), 50);
   }
 });
 
