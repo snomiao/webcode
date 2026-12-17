@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { legacyRepoRedirect, repoPath, serveMounts } from "./repo-route";
 
 describe("repository URLs", () => {
-  test("tailnet mounts restore the configured base without claiming /gh", () => {
+  test("tailnet mounts restore both /webcode and /gh", () => {
     expect(serveMounts("/webcode", 3001)).toEqual([
       { mount: "/webcode", target: "http://127.0.0.1:3001/webcode/" },
+      { mount: "/gh", target: "http://127.0.0.1:3001/webcode/gh" },
     ]);
     expect(serveMounts("/", 3001)).toHaveLength(1);
     expect(serveMounts("/gh", 3001)).toEqual([{ mount: "/gh", target: "http://127.0.0.1:3001/gh/" }]);

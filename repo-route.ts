@@ -11,7 +11,9 @@ export function normalizeBase(value = "/"): string {
 export function serveMounts(base: string, port: number): { mount: string; target: string }[] {
   base = normalizeBase(base);
   const target = `http://127.0.0.1:${port}${base}`;
-  return [{ mount: base === "/" ? "/" : base.slice(0, -1), target }];
+  const mounts = [{ mount: base === "/" ? "/" : base.slice(0, -1), target }];
+  if (base !== "/" && base !== "/gh/") mounts.push({ mount: "/gh", target: `${target}gh` });
+  return mounts;
 }
 
 /** Repository routes are independent of the internal asset/API mount. */
