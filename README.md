@@ -38,18 +38,14 @@ bun run start
 On first use, portless creates and trusts a local CA. The app is then available
 at `https://webcode.localhost`.
 
-`start` builds the shell once and serves the bundle (`vite preview`), so
-editing this checkout never reloads open tabs; restart to pick up changes.
-When working on webcode itself, `bun run dev` runs the vite dev server with
-HMR instead.
+`start` builds the shell once and serves `dist/` from a front door that also
+proxies VS Code and the terminal, so editing this checkout never reloads open
+tabs. When working on webcode itself, run `bun run dev` (Vite + HMR on :4391):
+it writes `.dev-server.json`, and the front door transparently serves the dev
+server on the same URL until it stops (add `?prod=1` to force the built
+bundle). Nothing else restarts.
 
-To use the shell directly without portless:
-
-```sh
-bun run dev:direct
-```
-
-This exposes the Vite shell at `http://localhost:3001`.
+To use the shell directly without portless: `PORT=3001 bun start.ts`.
 
 ## Run at boot and CLI
 
@@ -160,7 +156,7 @@ Start Webcode with a matching base path and allow only your machine’s hostname
 ```sh
 export WEBCODE_BASE_PATH=/webcode
 export __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS="$(tailscale status --json | bun -e 'console.log((await Bun.stdin.json()).Self.DNSName.replace(/\.$/, ""))')"
-bun run dev:direct
+PORT=3001 bun start.ts
 ```
 
 In another terminal, add the private route without replacing other apps:

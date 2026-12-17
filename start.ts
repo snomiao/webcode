@@ -1,11 +1,11 @@
 /**
  * Launcher for the web-code lab.
  *
- *  1. spawn the vite shell (and its VS Code/wtx reverse proxies): the built
- *     bundle via `vite preview` by default, or the dev server with HMR when
- *     run with `--dev`. `code serve-web` on :9999 is started lazily on demand
- *     by the gateway when a user clicks to show VS Code.
- *  2. spawn the wtx PTY WebSocket server
+ *  1. serve the built bundle (internal `vite preview`) behind a Bun front door
+ *     that also proxies VS Code and wtx, and transparently hands over to a
+ *     running `bun run dev` (see front-door.ts). `code serve-web` on :9999 is
+ *     started lazily on demand by the gateway.
+ *  2. spawn (or reuse) the wtx PTY WebSocket server
  *
  * Run with `portless webcode bun start.ts` for
  * https://webcode.localhost/gh/<owner>/<repo>/tree/<branch>.
@@ -20,11 +20,13 @@ import { fileURLToPath } from "node:url";
 import { appBase } from "./server-base";
 import { serveMounts } from "./repo-route";
 import { findTailscale } from "./find-tailscale";
+import { startFrontDoor } from "./front-door";
+import { VSCODE_PORT } from "./vscode-server";
+import net from "node:net";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SHELL_PORT = Number(process.env.PORT || 3001);
-// `--dev` (or WEBCODE_DEV=1): vite dev server + HMR instead of the built shell.
-const DEV = process.argv.includes("--dev") || process.env.WEBCODE_DEV === "1";
+const WTX_PORT = Number(process.env.TERMINAL_WS_PORT || 3004);
 // Opt-in Tailscale Serve: publish the shell on the tailnet at
 //   https://<machine>.<tailnet>.ts.net<appBase>
 // mounted at appBase so nothing else on the tailnet origin is claimed. Opt-in
@@ -54,7 +56,7 @@ const STABLE_MS = 10_000;
 // spawn can't exec directly — it needs a shell. Harmless on Unix.
 const NEEDS_SHELL = process.platform === "win32";
 
-function supervise(cmd: string, args: string[], label: string): void {
+function supervise(cmd: string, args: string[], label: string, detached = false): void {
   let restarts = 0;
   let startedAt = 0;
 
@@ -67,12 +69,16 @@ function supervise(cmd: string, args: string[], label: string): void {
     // `bun lab/web-code/start.ts` from the repo root starts vite with the
     // repo root as its root → no config, no index.html, every route 404s.
     const child = spawn(cmd, args, {
-      stdio: "inherit",
+      stdio: detached ? "ignore" : "inherit",
       shell: NEEDS_SHELL,
       cwd: HERE,
+      detached,
     });
     startedAt = Date.now();
-    children.set(label, child);
+    // Detached children outlive us (live terminals survive restarts), so
+    // they are not killed on shutdown.
+    if (detached) child.unref();
+    else children.set(label, child);
     child.on("exit", (code, signal) => {
       children.delete(label);
       if (shuttingDown) return;
@@ -166,6 +172,24 @@ async function tailscaleServeDown(bin: string): Promise<void> {
   }
 }
 
+function isListening(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.connect(port, "127.0.0.1");
+    sock.once("connect", () => (sock.destroy(), resolve(true)));
+    sock.once("error", () => resolve(false));
+  });
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer().listen(0, "127.0.0.1", () => {
+      const { port } = srv.address() as net.AddressInfo;
+      srv.close(() => resolve(port));
+    });
+    srv.once("error", reject);
+  });
+}
+
 async function main() {
   // VS Code (`code serve-web`) is NOT started eagerly here — the vite gateway
   // spawns it lazily on demand via POST /api/vscode/start when the user clicks
@@ -178,15 +202,9 @@ async function main() {
   const tsHost = tailscaleBin ? await tailscaleHost(tailscaleBin) : null;
   if (tsHost) process.env.__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS ??= tsHost;
 
-  // 2. vite shell (also reverse-proxies /_vscode and /_wtx so portless only
-  // needs one named route). Default: build once, then serve the bundle with
-  // `vite preview`, so editing this checkout never reloads open tabs. --dev:
-  // the vite dev server with HMR, for working on the shell itself.
-  const viteArgs = ["--host", "127.0.0.1", "--port", String(SHELL_PORT), "--strictPort"];
-  if (DEV) {
-    process.env.WEBCODE_HMR = "1";
-    supervise("bunx", ["vite", ...viteArgs], "vite shell (dev)");
-  } else {
+  // 2. production bundle: build if stale, serve it with an internal
+  // `vite preview` (static + /api gateway) behind the front door below.
+  {
     const stamp = buildStamp();
     if (existsSync(path.join(HERE, "dist", "index.html")) && readText(BUILD_STAMP_FILE) === stamp) {
       console.log("[web-code] shell bundle is up to date; skipping vite build");
@@ -204,11 +222,28 @@ async function main() {
       mkdirSync(path.dirname(BUILD_STAMP_FILE), { recursive: true });
       writeFileSync(BUILD_STAMP_FILE, stamp);
     }
-    supervise("bunx", ["vite", "preview", ...viteArgs], "vite shell");
+  }
+  const previewPort = await freePort();
+  supervise("bunx", ["vite", "preview", "--host", "127.0.0.1", "--port", String(previewPort), "--strictPort"], "vite shell");
+
+  // 3. wtx PTY WebSocket server (web terminal backend, ?ui=wtx). Reuse one
+  // that is already listening; spawn detached so it survives our restarts.
+  if (await isListening(WTX_PORT)) {
+    console.log(`[web-code] reusing wtx already listening on :${WTX_PORT}`);
+  } else {
+    supervise("bun", [path.join(HERE, "lib", "wtx", "wtx.mjs")], "wtx terminal", true);
   }
 
-  // 3. wtx PTY WebSocket server (web terminal backend, ?ui=wtx)
-  supervise("bun", [path.join(HERE, "lib", "wtx", "wtx.mjs")], "wtx terminal");
+  // 4. front door: dist/ + /_vscode + /_wtx, live-overridden by `bun run dev`
+  // (.dev-server.json) without restarting anything.
+  startFrontDoor({
+    root: HERE,
+    port: SHELL_PORT,
+    base: appBase,
+    vscodePort: VSCODE_PORT,
+    wtxPort: WTX_PORT,
+    previewPort,
+  });
 
   // Give the child services a moment to start before printing the URL.
   await new Promise((r) => setTimeout(r, 1500));
@@ -223,7 +258,7 @@ async function main() {
       `  Terminal: ${base}gh/<owner>/<repo>/tree/<branch>?ui=wtx`,
   );
 
-  // 4. optional: expose the same shell on the tailnet via Tailscale Serve.
+  // 5. optional: expose the same shell on the tailnet via Tailscale Serve.
   let tailscaleServed = false;
   if (TAILSCALE_SERVE) {
     if (!tailscaleBin) {
@@ -243,7 +278,7 @@ async function main() {
     }
   }
 
-  // 5. cleanup on exit
+  // 6. cleanup on exit
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true; // stop supervisors from respawning during teardown

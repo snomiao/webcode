@@ -269,14 +269,21 @@ function liveTitle(rel: string) {
 }
 
 let dupBanner: HTMLDivElement | null = null;
+const dupChan =
+  typeof BroadcastChannel !== "undefined"
+    ? new BroadcastChannel(`webcode-dup:${location.pathname}`)
+    : null;
+dupChan?.addEventListener("message", (e) => {
+  if (e.data?.type === "close-others" && e.data.keepName !== window.name) {
+    window.close();
+  }
+});
 
 /**
- * This repo is already open in another (primary) tab. Offer to jump to it.
- * Focus works only via a named-window handle — `window.open("", primaryName)`
- * brings the uniquely-named primary tab forward (plain `window.focus()` on a
- * background tab is blocked by browsers). Then close this duplicate.
+ * This repo is already open in another tab. Offer to close the other tab(s)
+ * from here (since the user is already in this tab).
  */
-function showDupBanner(primaryName: string) {
+function showDupBanner(_primaryName: string) {
   if (dupBanner) return;
   const b = document.createElement("div");
   b.style.cssText =
@@ -286,14 +293,14 @@ function showDupBanner(primaryName: string) {
     "box-shadow:0 2px 10px rgba(0,0,0,.5)";
   b.innerHTML =
     `⧉ Also open in another tab. ` +
-    `<a href="#" id="dup-go" style="color:#ffd479;font-weight:600">Switch &amp; close</a>` +
+    `<a href="#" id="dup-go" style="color:#ffd479;font-weight:600">Close others</a>` +
     ` · <a href="#" id="dup-x" style="color:#bbb;text-decoration:none">dismiss</a>`;
   document.body.appendChild(b);
   dupBanner = b;
   b.querySelector("#dup-go")?.addEventListener("click", (e) => {
     e.preventDefault();
-    window.open("", primaryName); // focus the canonical tab by its window.name
-    window.close(); // close this duplicate (works if it was script-opened)
+    dupChan?.postMessage({ type: "close-others", keepName: window.name });
+    hideDupBanner();
   });
   b.querySelector("#dup-x")?.addEventListener("click", (e) => {
     e.preventDefault();

@@ -9,15 +9,15 @@
   "scripts": {
     "postinstall": "bun scripts/install-wtx.ts",
     "start": "portless webcode bun start.ts",
-    "dev": "portless webcode bun start.ts --dev",
-    "dev:direct": "bun run start.ts --dev",
+    "dev": "WEBCODE_HMR=1 vite --port 4391 --strictPort",
     "shell": "vite --port 3001 --strictPort",
     "build": "vite build",
     "plugins": "bun scripts/publish-plugins.ts",
-    "typecheck": "tsrs --noEmit --moduleResolution bundler --module preserve --target es2022 --jsx react-jsx --skipLibCheck vite-env.d.ts cli.ts service/index.ts service/types.ts service/util.ts service/windows.ts service/systemd.ts service/oxmgr.ts start.ts vscode-server.ts system-stats.ts vite.config.ts shell.ts terminal.tsx provision.ts provision-client.ts plugins/git.ts scripts/publish-plugins.ts",
+    "typecheck": "tsrs --noEmit --moduleResolution bundler --module preserve --target es2022 --jsx react-jsx --skipLibCheck --types bun,node vite-env.d.ts cli.ts service/index.ts service/types.ts service/util.ts service/windows.ts service/systemd.ts service/oxmgr.ts start.ts front-door.ts vscode-server.ts system-stats.ts vite.config.ts shell.ts terminal.tsx provision.ts provision-client.ts plugins/git.ts scripts/publish-plugins.ts",
     "test:postinstall": "bun test scripts/install-wtx.test.ts"
   },
   "devDependencies": {
+    "@types/bun": "^1.4.5",
     "@types/react": "^18",
     "@types/react-dom": "^18",
     "@types/ws": "^8.18.1",

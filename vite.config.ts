@@ -1,6 +1,7 @@
 import { publishPlugins } from "./scripts/publish-plugins";
 import { appBase } from "./server-base";
 import { legacyRepoRedirect } from "./repo-route";
+import { rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +25,7 @@ import {
   stopVscodeServer,
 } from "./vscode-server";
 import { getSystemStats } from "./system-stats";
+import { DEV_FILE } from "./front-door";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -54,7 +56,7 @@ export default defineConfig({
     // Dev mode only (`start.ts --dev`). A checkout of webcode is often edited
     // from inside webcode, and with HMR every save to the shell's sources
     // full-reloads every open tab — tearing down the VS Code and terminal
-    // iframes. Off unless WEBCODE_HMR=1, which `start.ts --dev` sets.
+    // iframes. Off unless WEBCODE_HMR=1, which `bun run dev` sets.
     hmr: process.env.WEBCODE_HMR === "1",
     proxy: {
       [`${appBase}_vscode/`]: {
@@ -84,11 +86,30 @@ export default defineConfig({
     { name: "webcode-status-plugins", apply: "build", writeBundle: options => publishPlugins(options.dir) },
     {
       name: "web-code-shell",
-      // Same gateway (API, status socket) on the dev server (`start.ts
-      // --dev`) and on the preview server that serves the built shell
+      // Same gateway (API, status socket) on the dev server (`bun run
+      // dev`) and on the preview server that serves the built shell
       // (`start.ts`).
       configureServer: installGateway,
       configurePreviewServer: installGateway,
+    },
+    {
+      // Announce this dev server to the front door (start.ts) so it takes over
+      // the stable URL while running; removed again on exit.
+      name: "webcode-dev-announce",
+      apply: "serve",
+      configureServer(server) {
+        const file = path.join(HERE, DEV_FILE);
+        const remove = () => rmSync(file, { force: true });
+        server.httpServer?.once("listening", () => {
+          const addr = server.httpServer?.address();
+          if (addr && typeof addr === "object")
+            writeFileSync(file, JSON.stringify({ port: addr.port, pid: process.pid }));
+        });
+        server.httpServer?.once("close", remove);
+        process.once("exit", remove);
+        for (const sig of ["SIGINT", "SIGTERM"] as const)
+          process.once(sig, () => (remove(), process.exit(0)));
+      },
     },
   ],
 });
