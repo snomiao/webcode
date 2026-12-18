@@ -90,8 +90,8 @@ export function startFrontDoor(opts: {
         const hit = staticFile(u);
         if (hit) return hit;
       }
-      const send = (t: URL) =>
-        fetch(t, {
+      const send = async (t: URL) => {
+        const res = await fetch(t, {
           method: req.method,
           headers: req.headers,
           body: req.body,
@@ -99,6 +99,15 @@ export function startFrontDoor(opts: {
           // @ts-expect-error bun/undici streaming request bodies
           duplex: "half",
         });
+        // Bun's fetch() decompresses the body automatically; forwarding the
+        // upstream content-encoding/content-length/transfer-encoding headers
+        // causes reverse proxies (e.g. Tailscale Serve) to abort the stream.
+        const headers = new Headers(res.headers);
+        headers.delete("content-encoding");
+        headers.delete("content-length");
+        headers.delete("transfer-encoding");
+        return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+      };
       try {
         return await send(target);
       } catch (e) {
