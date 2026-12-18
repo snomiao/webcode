@@ -326,23 +326,36 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
     : "";
 
   return (
-    <div ref={hostRef} style={{ width: "100%", height: "100%" }}>
-      <WTx wsUrl={appPath("_wtx/")} cwd={cwd} statusBar />
-      {slot &&
-        createPortal(
-          <>
-            {rel && <StatusPlugins git={git} rel={rel} />}
-            {latestStats && (
-              <span
-                data-testid="system-usage-status"
-                title={statsTooltip}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                  height: 18,
-                  padding: "0 6px",
-                  borderRadius: 3,
+    <div ref={hostRef} style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%" }}>
+      <div style={{ flex: 1, minHeight: 0 }}>
+        <WTx wsUrl={appPath("_wtx/")} cwd={cwd} />
+      </div>
+      <div
+        data-wtx-status-bar
+        style={{
+          flex: "0 0 auto",
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          padding: "2px 8px",
+          background: "#181818",
+          borderTop: "1px solid #2b2b2b",
+          font: '12px/18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+          color: "#ccc",
+        }}
+      >
+        {rel && <StatusPlugins git={git} rel={rel} />}
+        {latestStats && (
+          <span
+            data-testid="system-usage-status"
+            title={statsTooltip}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              height: 18,
+              padding: "0 6px",
+              borderRadius: 3,
                   background: criticalResource
                     ? "#5c1b1b"
                     : highResources.length > 0
@@ -447,9 +460,7 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
                     : "Show VS Code"}
               </button>
             )}
-          </>,
-          slot,
-        )}
+      </div>
     </div>
   );
 }
