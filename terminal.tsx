@@ -34,6 +34,7 @@ interface SystemStatsResponse {
 
 interface SystemStatsSample extends SystemStatsResponse {
   t: number;
+  vscodeRamMb?: number | null;
 }
 
 type ResourceKey = keyof SystemStatsResponse;
@@ -456,8 +457,8 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
                 {busyStarting
                   ? "Starting VS Code…"
                   : panelVisible
-                    ? "Hide VS Code"
-                    : "Show VS Code"}
+                    ? `Hide VS Code${latestStats?.vscodeRamMb != null ? ` (${latestStats.vscodeRamMb}MB)` : ""}`
+                    : `Show VS Code${latestStats?.vscodeRamMb != null ? ` (${latestStats.vscodeRamMb}MB)` : ""}`}
               </button>
             )}
       </div>

@@ -16,6 +16,7 @@ export interface SystemStats {
   ram: number | null;
   swap: number | null;
   disk: number | null;
+  vscodeRamMb?: number | null;
 }
 
 interface CpuTotals {
@@ -56,11 +57,41 @@ async function sampleCpuPct(): Promise<number | null> {
   return Math.round(busy * 100);
 }
 
-function sampleRamPct(): number | null {
+async function sampleRamPct(): Promise<number | null> {
   const total = os.totalmem();
   if (!total) return null;
+  if (process.platform === "darwin") {
+    const out = await execText("vm_stat", []);
+    if (out) {
+      const pageSizeMatch = /page size of (\d+) bytes/i.exec(out);
+      const pageSize = pageSizeMatch ? Number(pageSizeMatch[1]) : 16384;
+      const pages = (label: string) => {
+        const m = new RegExp(`^${label}:\\s+(\\d+)\\.`, "m").exec(out);
+        return m ? Number(m[1]) : 0;
+      };
+      const usedBytes =
+        (pages("Pages active") + pages("Pages wired down") + pages("Pages occupied by compressor")) *
+        pageSize;
+      if (usedBytes > 0) {
+        return Math.round(Math.max(0, Math.min(1, usedBytes / total)) * 100);
+      }
+    }
+  }
   const used = total - os.freemem();
   return Math.round(Math.max(0, Math.min(1, used / total)) * 100);
+}
+
+async function sampleVscodeRamMb(): Promise<number | null> {
+  if (process.platform === "win32") return null;
+  const out = await execText("ps", ["-eo", "rss,args"]);
+  if (!out) return null;
+  let rssKb = 0;
+  for (const line of out.split("\n")) {
+    if (!line.includes("serve-web") && !line.includes("code-server")) continue;
+    const m = /^\s*(\d+)\s+/.exec(line);
+    if (m) rssKb += Number(m[1]);
+  }
+  return rssKb > 0 ? Math.round(rssKb / 1024) : null;
 }
 
 async function sampleDiskPct(): Promise<number | null> {
@@ -141,16 +172,19 @@ export async function getSystemStats(): Promise<SystemStats> {
   if (inFlight) return inFlight;
 
   inFlight = (async () => {
-    const [cpu, disk, swap] = await Promise.all([
+    const [cpu, ram, disk, swap, vscodeRamMb] = await Promise.all([
       sampleCpuPct(),
+      sampleRamPct(),
       sampleDiskPct(),
       sampleSwapPct(),
+      sampleVscodeRamMb(),
     ]);
     const value: SystemStats = {
       cpu,
-      ram: sampleRamPct(),
+      ram,
       swap,
       disk,
+      vscodeRamMb,
     };
     cachedStats = { at: Date.now(), value };
     return value;
