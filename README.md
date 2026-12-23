@@ -40,7 +40,7 @@ at `https://webcode.localhost`.
 
 `start` builds the shell once and serves `dist/` from a front door that also
 proxies VS Code and the terminal, so editing this checkout never reloads open
-tabs. When working on webcode itself, run `bun run dev` (Vite + HMR on :4391):
+tabs. When working on webcode itself, run `bun run dev` (`bun --hot dev-server.ts`, Bun HMR on :4391):
 it writes `.dev-server.json`, and the front door transparently serves the dev
 server on the same URL until it stops (add `?prod=1` to force the built
 bundle). Nothing else restarts.
