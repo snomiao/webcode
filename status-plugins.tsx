@@ -12,7 +12,7 @@ async function loadPlugins(): Promise<StatusPlugin[]> {
   const files: string[] = await response.json();
   return Promise.all(files.map(async file => {
     if (!/^[a-z0-9_-]+\.js$/i.test(file)) throw new Error("Invalid plugin filename");
-    const source = import.meta.env.DEV ? file.replace(/\.js$/, ".ts") : file;
+    const source = process.env.NODE_ENV !== "production" ? file.replace(/\.js$/, ".ts") : file;
     const url = root + source + "?v=" + Date.now();
     const module = await import(/* @vite-ignore */ url);
     if (typeof module.default !== "function") throw new Error("Invalid plugin " + file);

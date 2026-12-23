@@ -1,40 +1,30 @@
 import { publishPlugins } from "./scripts/publish-plugins";
 import { appBase } from "./server-base";
 import { buildBase } from "./build-base";
-import { legacyRepoRedirect } from "./repo-route";
-import { rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineConfig, type ViteDevServer } from "vite";
+import { defineConfig, type PreviewServer } from "vite";
 import react from "@vitejs/plugin-react";
-import { WebSocketServer, type WebSocket } from "ws";
-import {
-  createBranch,
-  createRepo,
-  folderFor,
-  parseSpec,
-  provision,
-  statusOf,
-  refreshStatus,
-  watchStatus,
-} from "./provision";
-import {
-  VSCODE_PORT,
-  getVscodeStatus,
-  startVscodeServer,
-  stopVscodeServer,
-} from "./vscode-server";
-import { getSystemStats } from "./system-stats";
-import { DEV_FILE } from "./front-door";
+import { WebSocketServer } from "ws";
+import { Readable } from "node:stream";
+import { folderFor } from "./provision";
+import { createGateway } from "./gateway";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
-// Without WEBCODE_BASE_PATH, keep the base the served dist/ was built for
-// (see build-base.ts), so a bare `bun run build` can't break a mounted service.
-const built = buildBase(process.env.WEBCODE_BASE_PATH, path.join(HERE, "dist", "index.html"));
-if (built.inherited)
-  console.log(`[webcode] WEBCODE_BASE_PATH unset; keeping dist/'s base ${built.base} (set WEBCODE_BASE_PATH to change it)`);
+/**
+ * The base for this command. `vite build` without WEBCODE_BASE_PATH keeps the
+ * base the served dist/ was built for (see build-base.ts), so a bare `bun run
+ * build` can't break a mounted service. Serving (`vite`, `vite preview`) keeps
+ * appBase, which its middleware and proxies also use.
+ */
+function baseFor(command: "build" | "serve"): string {
+  if (command !== "build") return appBase;
+  const built = buildBase(process.env.WEBCODE_BASE_PATH, path.join(HERE, "dist", "index.html"));
+  if (built.inherited)
+    console.log(`[webcode] WEBCODE_BASE_PATH unset; keeping dist/'s base ${built.base} (set WEBCODE_BASE_PATH to change it)`);
+  return built.base;
+}
 
 /**
  * The shell server (port 3001). It serves:
@@ -47,36 +37,17 @@ if (built.inherited)
  *
  * `/api/`, `/__config`, VS Code, and wtx remain on one portless origin.
  */
-export default defineConfig({
-  base: built.base,
+export default defineConfig(({ command }) => {
+  const base = baseFor(command);
+  return {
+  base,
   // Point vite's env-file loader at a dedicated empty dir so it never picks up
   // `.env` / `.env.local` (from this lab or the repo root). The shell server is
   // an embedded dev tool — it runs purely on the system/default process env,
   // and provisioned worktrees get their own `.env.local` via provision.ts.
   envDir: path.join(HERE, "no-env"),
-  server: {
-    host: "127.0.0.1",
-    port: 3001,
-    strictPort: true,
-    // Reached through `tailscale serve` at https://<host>.ts.net/webcode/.
-    allowedHosts: [".ts.net"],
-    // Dev mode only (`start.ts --dev`). A checkout of webcode is often edited
-    // from inside webcode, and with HMR every save to the shell's sources
-    // full-reloads every open tab — tearing down the VS Code and terminal
-    // iframes. Off unless WEBCODE_HMR=1, which `bun run dev` sets.
-    hmr: process.env.WEBCODE_HMR === "1",
-    proxy: {
-      [`${appBase}_vscode/`]: {
-        target: `http://127.0.0.1:${VSCODE_PORT}`,
-        ws: true,
-      },
-      [`${appBase}_wtx/`]: {
-        // Same default as lib/wtx/src/server.ts; override when 3004 is taken.
-        target: `http://127.0.0.1:${process.env.TERMINAL_WS_PORT || 3004}`,
-        ws: true,
-      },
-    },
-  },
+  // Same variable Bun's dev server inlines (bunfig.toml, dev-server.ts).
+  define: { "process.env.BUN_PUBLIC_BASE_URL": JSON.stringify(base) },
   preview: {
     allowedHosts: [".ts.net"],
   },
@@ -93,295 +64,66 @@ export default defineConfig({
     { name: "webcode-status-plugins", apply: "build", writeBundle: options => publishPlugins(options.dir) },
     {
       name: "web-code-shell",
-      // Same gateway (API, status socket) on the dev server (`bun run
-      // dev`) and on the preview server that serves the built shell
-      // (`start.ts`).
-      configureServer: installGateway,
+      // The preview server that serves the built shell (`start.ts`). Dev
+      // runs on Bun instead (dev-server.ts), sharing gateway.ts.
       configurePreviewServer: installGateway,
     },
-    {
-      // Announce this dev server to the front door (start.ts) so it takes over
-      // the stable URL while running; removed again on exit.
-      name: "webcode-dev-announce",
-      apply: "serve",
-      configureServer(server) {
-        const file = path.join(HERE, DEV_FILE);
-        const remove = () => rmSync(file, { force: true });
-        server.httpServer?.once("listening", () => {
-          const addr = server.httpServer?.address();
-          if (addr && typeof addr === "object")
-            writeFileSync(file, JSON.stringify({ port: addr.port, pid: process.pid }));
-        });
-        server.httpServer?.once("close", remove);
-        process.once("exit", remove);
-        for (const sig of ["SIGINT", "SIGTERM"] as const)
-          process.once(sig, () => (remove(), process.exit(0)));
-      },
-    },
   ],
+};
 });
 
 function installGateway(
-  server: Pick<ViteDevServer, "middlewares" | "httpServer">,
+  server: Pick<PreviewServer, "middlewares" | "httpServer">,
 ) {
-  server.middlewares.use((req, res, next) => {
-    const redirect = legacyRepoRedirect(req.url ?? "/", appBase);
-    if (redirect && (req.method === "GET" || req.method === "HEAD")) {
-      res.writeHead(308, { Location: redirect });
-      res.end();
-      return;
-    }
-    next();
-  });
-  // Multiplexed git-status WebSocket at /api/watch-ws. One socket (held
-  // by a client SharedWorker, shared across all tabs) carries many repo
-  // subscriptions: {type:'sub'|'unsub', rel}. The server pushes
-  // {rel, status} on every change. Watchers are server-side-deduped per
-  // worktree (see provision.watchStatus), so 10+ tabs cost one watcher
-  // per distinct repo and a single connection total. This sidesteps the
-  // HTTP/1.1 ~6-connections-per-origin cap that long-lived SSE hits.
+  const gw = createGateway(appBase);
   const wss = new WebSocketServer({ noServer: true });
   server.httpServer?.on("upgrade", (req, socket, head) => {
-    const { pathname } = new URL(req.url ?? "", "http://localhost");
-    if (pathname !== `${appBase}api/watch-ws`) return; // leave vite HMR upgrades alone
-    wss.handleUpgrade(req, socket, head, (ws) => handleWatchSocket(ws));
-  });
-
-  async function handleWatchSocket(ws: WebSocket) {
-    const subs = new Map<string, () => Promise<void>>(); // rel -> unsubscribe
-    ws.on("message", async (data) => {
-      let m: { type?: string; rel?: string };
-      try {
-        m = JSON.parse(data.toString());
-      } catch {
-        return;
-      }
-      const rel = String(m.rel ?? "");
-      const spec = parseSpec(rel);
-      if (!spec) return;
-      if (m.type === "sub") {
-        if (subs.has(rel)) return;
-        const send = (msg: object) => {
-          if (ws.readyState === ws.OPEN)
-            ws.send(JSON.stringify({ rel, ...msg }));
-        };
-        const initial = await statusOf(spec);
-        if (initial) send({ activity: false, status: initial });
-        try {
-          subs.set(rel, await watchStatus(spec, (e) => send(e)));
-        } catch {
-          // worktree not provisioned / watcher unavailable — initial
-          // snapshot (if any) already sent; no live updates.
-        }
-      } else if (m.type === "unsub") {
-        const unsub = subs.get(rel);
-        subs.delete(rel);
-        await unsub?.();
-      }
+    if (!gw.isWatchSocket(new URL(req.url ?? "", "http://localhost"))) return; // leave vite HMR upgrades alone
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const h = gw.watchSocket(ws);
+      ws.on("message", (d) => void h.message(d.toString()));
+      ws.on("close", () => void h.close());
+      ws.on("error", () => void h.close());
     });
-    const cleanup = async () => {
-      for (const unsub of subs.values()) await unsub();
-      subs.clear();
-    };
-    ws.on("close", cleanup);
-    ws.on("error", cleanup);
-  }
-
-  // The base path exists for the Tailscale mount (https://<host>.ts.net/webcode/).
-  // Locally (webcode.localhost, localhost:<port>) serve the same app at the
-  // root too: map unprefixed requests onto the base. The client parses
-  // either form (app-base.ts) and always requests prefixed URLs itself.
-  if (appBase !== "/") {
-    const bare = appBase.slice(0, -1);
-    server.middlewares.use((req, _res, next) => {
-      const url = req.url ?? "/";
-      if (url !== bare && !url.startsWith(appBase) && !url.startsWith(`${bare}?`)) req.url = bare + url;
-      next();
-    });
-  }
-
-  server.middlewares.use(`${appBase}__config`, (_req, res) => {
-    res.setHeader("Content-Type", "application/json");
-    // `wsRoot` is the absolute path to the workspace root, joined
-    // server-side so the client never concatenates with "/" (which
-    // would produce mixed separators on Windows). Matches the base
-    // used by provision.ts (folderFor).
-    res.end(
-      JSON.stringify({
-        home: os.homedir(),
-        wsRoot: path.join(os.homedir(), "ws"),
-      }),
-    );
   });
+  server.httpServer?.once("close", gw.close);
 
-  // Lazy VS Code lifecycle API:
-  //   GET  /api/vscode/status -> { running, starting, managed, port }
-  //   POST /api/vscode/start  -> start `code serve-web` on demand, wait until listening
-  //   POST /api/vscode/stop   -> stop the managed `code serve-web` process tree
-  server.middlewares.use(`${appBase}api/vscode/`, async (req, res) => {
-    const json = (status: number, body: unknown) => {
-      res.statusCode = status;
-      res.setHeader("Content-Type", "application/json");
-      res.setHeader("Cache-Control", "no-store");
-      res.end(JSON.stringify(body));
-    };
+  // Node request -> Fetch Request -> gateway; unmatched requests fall
+  // through to vite with the base-normalized URL.
+  server.middlewares.use(async (req, res, next) => {
     try {
-      const url = new URL(req.url ?? "", "http://localhost");
-      const action = url.pathname
-        .replace(new RegExp(`^(${appBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}|/)?api/vscode/`), "")
-        .replace(/^\/+/, "");
-      if (action === "status" && req.method === "GET") {
-        return json(200, await getVscodeStatus());
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const ac = new AbortController();
+      res.on("close", () => ac.abort());
+      const hasBody = req.method !== "GET" && req.method !== "HEAD";
+      const request = new Request(url, {
+        method: req.method,
+        headers: req.headers as Record<string, string>,
+        body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
+        signal: ac.signal,
+        // @ts-expect-error node streaming request bodies
+        duplex: "half",
+      });
+      const response = await gw.fetch(request);
+      if (!response) {
+        const n = gw.normalizeUrl(url);
+        req.url = n.pathname + n.search;
+        return next();
       }
-      if (action === "start" && req.method === "POST") {
-        const result = await startVscodeServer();
-        return json(result.ok ? 200 : 502, result);
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      if (!response.body) return res.end();
+      const reader = response.body.getReader();
+      res.on("close", () => void reader.cancel().catch(() => {}));
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(value);
       }
-      if (action === "stop" && req.method === "POST") {
-        const result = await stopVscodeServer();
-        return json(result.ok ? 200 : 500, result);
-      }
-      return json(404, { ok: false, error: "expected GET /api/vscode/status or POST /api/vscode/start|stop" });
+      res.end();
     } catch (e) {
-      return json(500, { ok: false, error: String(e) });
+      if (!res.headersSent) res.statusCode = 500;
+      res.end(String(e));
     }
-  });
-
-  server.httpServer?.once("close", () => {
-    void stopVscodeServer();
-  });
-
-  // Host resource usage (CPU, RAM, Swap, Disk) for high-usage status bar warnings.
-  server.middlewares.use(`${appBase}api/system/stats`, async (req, res) => {
-    res.setHeader("Content-Type", "application/json");
-    res.setHeader("Cache-Control", "no-store");
-    if (req.method !== "GET") {
-      res.statusCode = 405;
-      res.end(JSON.stringify({ error: "method not allowed" }));
-      return;
-    }
-    try {
-      res.end(JSON.stringify(await getSystemStats()));
-    } catch (e) {
-      res.statusCode = 500;
-      res.end(JSON.stringify({ error: String(e) }));
-    }
-  });
-
-  // GET  /api/repo/<owner>/<repo>/tree/<branch>          -> provision
-  //   (`?stream=1` streams NDJSON progress, then the result)
-  // POST /api/repo/<owner>/<repo>/tree/<branch>?create=1 -> create the
-  //   branch locally off the repo's default branch (no push), for when
-  //   provision returned reason:"branch-not-found".
-  // POST /api/repo/<owner>/<repo>/tree/<branch>?createRepo=1 -> `gh repo
-  //   create --private` + a fresh local repo on <branch>, for when provision
-  //   returned reason:"repo-not-found".
-  // POST /api/repo/<owner>/<repo>/tree/<branch>?recover=1 -> back up a
-  //   populated folder with no .git, then provision (reason:"missing-git").
-  server.middlewares.use(`${appBase}api/repo/`, async (req, res) => {
-    const json = (status: number, body: unknown) => {
-      res.statusCode = status;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify(body));
-    };
-    try {
-      const url = new URL(req.url ?? "", "http://localhost");
-      // The middleware sees the full path, so parse after "/api/repo/".
-      const full = decodeURIComponent(url.pathname);
-      const specPath = full.replace(/^\/api\/repo\//, "");
-      const spec = parseSpec(specPath);
-      if (!spec) {
-        return json(400, {
-          ok: false,
-          error: "expected /api/repo/<owner>/<repo>/tree/<branch>",
-        });
-      }
-      const isPost = req.method === "POST";
-      const isCreate = isPost && url.searchParams.get("create") === "1";
-      const isCreateRepo = isPost && url.searchParams.get("createRepo") === "1";
-      const recover = isPost && url.searchParams.get("recover") === "1";
-      if (!isCreate && !isCreateRepo && url.searchParams.get("stream") === "1") {
-        // NDJSON: {type:"progress",…} lines while a clone/setup runs,
-        // then one {type:"result",result}. Pings keep proxies from
-        // dropping the connection during a quiet install step.
-        res.writeHead(200, {
-          "Content-Type": "application/x-ndjson",
-          "Cache-Control": "no-cache",
-          "X-Accel-Buffering": "no",
-        });
-        const line = (o: object) => res.write(`${JSON.stringify(o)}\n`);
-        const ping = setInterval(() => line({ type: "ping" }), 15_000);
-        try {
-          const result = await provision(spec, recover, (p) =>
-            line({ type: "progress", ...p }),
-          );
-          line({ type: "result", result });
-        } finally {
-          clearInterval(ping);
-          res.end();
-        }
-        return;
-      }
-      const result = isCreateRepo
-        ? await createRepo(spec)
-        : isCreate
-          ? await createBranch(spec)
-          : await provision(spec, recover);
-      return json(result.ok ? 200 : 502, result);
-    } catch (e) {
-      return json(500, { ok: false, error: String(e) });
-    }
-  });
-
-  // GET /api/watch/<owner>/<repo>/tree/<branch>
-  //   Server-Sent Events: pushes the worktree's git status on every
-  //   filesystem change (debounced), so the client can show live
-  //   dirty/ahead/behind without polling. One `data: <GitStatus JSON>`
-  //   per change, plus an initial snapshot and `: ping` heartbeats. The
-  //   per-connection watcher is torn down when the client disconnects.
-  server.middlewares.use(`${appBase}api/watch/`, async (req, res) => {
-    const url = new URL(req.url ?? "", "http://localhost");
-    const specPath = decodeURIComponent(url.pathname).replace(
-      /^\/api\/watch\//,
-      "",
-    );
-    const spec = parseSpec(specPath);
-    if (!spec) {
-      res.statusCode = 400;
-      return res.end("expected /api/watch/<owner>/<repo>/tree/<branch>");
-    }
-    if (req.method === "POST" && url.searchParams.has("refresh")) {
-      refreshStatus(spec);
-      res.statusCode = 204;
-      return res.end();
-    }
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive",
-      // disable proxy/middleware buffering of the stream
-      "X-Accel-Buffering": "no",
-    });
-    const send = (status: unknown) =>
-      res.write(`data: ${JSON.stringify(status)}\n\n`);
-
-    const initial = await statusOf(spec);
-    if (initial) send(initial);
-
-    let stop: (() => Promise<void>) | null = null;
-    try {
-      stop = await watchStatus(spec, event => { if (event.status) send(event.status); });
-    } catch {
-      // worktree not provisioned yet / watcher unavailable — the client
-      // still has the initial snapshot (or none) and simply gets no live
-      // updates; harmless.
-    }
-    // Heartbeat so intermediaries don't drop the idle connection.
-    const hb = setInterval(() => res.write(": ping\n\n"), 25_000);
-    req.on("close", () => {
-      clearInterval(hb);
-      void stop?.();
-    });
   });
 }
 

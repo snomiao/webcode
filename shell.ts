@@ -148,7 +148,7 @@ async function main() {
  * Accept /gh/<owner>/... and the legacy provider and owner paths.
  */
 function repoPathFromLocation(): string {
-  return repoPath(location.pathname, import.meta.env.BASE_URL);
+  return repoPath(location.pathname, process.env.BUN_PUBLIC_BASE_URL!);
 }
 
 // Tab title controller.
