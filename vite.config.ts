@@ -1,5 +1,6 @@
 import { publishPlugins } from "./scripts/publish-plugins";
 import { appBase } from "./server-base";
+import { buildBase } from "./build-base";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type PreviewServer } from "vite";
@@ -12,6 +13,20 @@ import { createGateway } from "./gateway";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 /**
+ * The base for this command. `vite build` without WEBCODE_BASE_PATH keeps the
+ * base the served dist/ was built for (see build-base.ts), so a bare `bun run
+ * build` can't break a mounted service. Serving (`vite`, `vite preview`) keeps
+ * appBase, which its middleware and proxies also use.
+ */
+function baseFor(command: "build" | "serve"): string {
+  if (command !== "build") return appBase;
+  const built = buildBase(process.env.WEBCODE_BASE_PATH, path.join(HERE, "dist", "index.html"));
+  if (built.inherited)
+    console.log(`[webcode] WEBCODE_BASE_PATH unset; keeping dist/'s base ${built.base} (set WEBCODE_BASE_PATH to change it)`);
+  return built.base;
+}
+
+/**
  * The shell server (port 3001). It serves:
  *   - the iframe page (web-code shell)
  *   - `GET /__config`        — server home dir + ws root for the client
@@ -22,15 +37,17 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
  *
  * `/api/`, `/__config`, VS Code, and wtx remain on one portless origin.
  */
-export default defineConfig({
-  base: appBase,
+export default defineConfig(({ command }) => {
+  const base = baseFor(command);
+  return {
+  base,
   // Point vite's env-file loader at a dedicated empty dir so it never picks up
   // `.env` / `.env.local` (from this lab or the repo root). The shell server is
   // an embedded dev tool — it runs purely on the system/default process env,
   // and provisioned worktrees get their own `.env.local` via provision.ts.
   envDir: path.join(HERE, "no-env"),
   // Same variable Bun's dev server inlines (bunfig.toml, dev-server.ts).
-  define: { "process.env.BUN_PUBLIC_BASE_URL": JSON.stringify(appBase) },
+  define: { "process.env.BUN_PUBLIC_BASE_URL": JSON.stringify(base) },
   preview: {
     allowedHosts: [".ts.net"],
   },
@@ -52,6 +69,7 @@ export default defineConfig({
       configurePreviewServer: installGateway,
     },
   ],
+};
 });
 
 function installGateway(
