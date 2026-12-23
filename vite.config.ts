@@ -1,5 +1,6 @@
 import { publishPlugins } from "./scripts/publish-plugins";
 import { appBase } from "./server-base";
+import { buildBase } from "./build-base";
 import { legacyRepoRedirect } from "./repo-route";
 import { rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -29,6 +30,12 @@ import { DEV_FILE } from "./front-door";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
+// Without WEBCODE_BASE_PATH, keep the base the served dist/ was built for
+// (see build-base.ts), so a bare `bun run build` can't break a mounted service.
+const built = buildBase(process.env.WEBCODE_BASE_PATH, path.join(HERE, "dist", "index.html"));
+if (built.inherited)
+  console.log(`[webcode] WEBCODE_BASE_PATH unset; keeping dist/'s base ${built.base} (set WEBCODE_BASE_PATH to change it)`);
+
 /**
  * The shell server (port 3001). It serves:
  *   - the iframe page (web-code shell)
@@ -41,7 +48,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
  * `/api/`, `/__config`, VS Code, and wtx remain on one portless origin.
  */
 export default defineConfig({
-  base: appBase,
+  base: built.base,
   // Point vite's env-file loader at a dedicated empty dir so it never picks up
   // `.env` / `.env.local` (from this lab or the repo root). The shell server is
   // an embedded dev tool — it runs purely on the system/default process env,
