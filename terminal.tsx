@@ -15,7 +15,7 @@ import "@xterm/xterm/css/xterm.css";
 import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { WTx } from "./lib/wtx/lib/wtx-react/src";
+import { WTx, type TerminalRenderer } from "./lib/wtx/lib/wtx-react/src";
 import { progressView, provisionFromLocation, type Config, type GitStatus, watchStatusLive } from "./provision-client";
 
 interface VscodeStatusResponse {
@@ -132,6 +132,42 @@ function ResourceSparkline({
   );
 }
 
+const RENDERER_KEY = "webcode:terminal-renderer";
+
+/**
+ * Terminal renderer: `?renderer=dom|webgl` wins, then the saved choice, then
+ * DOM (real text for page readers like 10ten; measured cheaper than WebGL for
+ * a large, constantly redrawing terminal).
+ */
+function initialRenderer(): TerminalRenderer {
+  // The shell page (parent, same origin) carries the user's URL; the
+  // terminal iframe's own URL only has ?repo=.
+  let search = location.search;
+  try {
+    if (window.parent !== window) search = window.parent.location.search + "&" + search.slice(1);
+  } catch {
+    /* cross-origin parent: own URL only */
+  }
+  const param = new URLSearchParams(search).get("renderer");
+  if (param === "dom" || param === "webgl") return param;
+  try {
+    const saved = localStorage.getItem(RENDERER_KEY);
+    if (saved === "dom" || saved === "webgl") return saved;
+  } catch {
+    /* storage blocked */
+  }
+  return "dom";
+}
+
+/** VS Code mark, monochrome so it follows the button's color. */
+function VscodeIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M17.6 1.3 9 9.2 4.1 5.5 2 6.5v11l2.1 1 4.9-3.7 8.6 7.9L22 20.9V3.1l-4.4-1.8ZM4.4 15.2V8.8L7.6 12l-3.2 3.2Zm13.2 1.6L12.6 12l5-4.8v9.6Z" />
+    </svg>
+  );
+}
+
 const STATUS_BTN_STYLE = {
   flexShrink: 0,
   height: 18,
@@ -177,6 +213,17 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
   const [panelVisible, setPanelVisible] = useState(false);
   const [panelStarting, setPanelStarting] = useState(false);
   const [statsHistory, setStatsHistory] = useState<SystemStatsSample[]>([]);
+  const [vscodeMenuOpen, setVscodeMenuOpen] = useState(false);
+  const [renderer, setRenderer] = useState<TerminalRenderer>(initialRenderer);
+  const [activeRenderer, setActiveRenderer] = useState<TerminalRenderer>(renderer);
+  const chooseRenderer = (next: TerminalRenderer) => {
+    setRenderer(next);
+    try {
+      localStorage.setItem(RENDERER_KEY, next);
+    } catch {
+      /* storage blocked: the choice lasts for this page only */
+    }
+  };
 
   const refreshVscodeStatus = useCallback(async () => {
     try {
@@ -329,7 +376,7 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
   return (
     <div ref={hostRef} style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%" }}>
       <div style={{ flex: 1, minHeight: 0 }}>
-        <WTx wsUrl={appPath("_wtx/")} cwd={cwd} />
+        <WTx wsUrl={appPath("_wtx/")} cwd={cwd} renderer={renderer} onRendererChange={setActiveRenderer} />
       </div>
       <div
         data-wtx-status-bar
@@ -402,64 +449,117 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
                 </span>
               </span>
             )}
-            {vscodeRunning && (
+            <button
+              type="button"
+              data-testid="terminal-renderer"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => chooseRenderer(renderer === "webgl" ? "dom" : "webgl")}
+              title={
+                activeRenderer === "dom"
+                  ? `DOM renderer (default): real text, works with page readers like 10ten.${renderer === "webgl" ? " WebGL is unavailable here." : ""} Click for WebGL.`
+                  : "WebGL renderer: draws on the GPU; page readers like 10ten can't see the text. Click for DOM."
+              }
+              style={{ ...STATUS_BTN_STYLE, padding: "0 6px" }}
+            >
+              {activeRenderer === "dom" ? "DOM" : "WebGL"}
+            </button>
+            {(inSplitShell || vscodeRunning) && (
               <span
-                data-testid="vscode-running-warning"
-                title={
-                  stopError ??
-                  "VS Code server (code serve-web) is running in the background"
-                }
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  height: 18,
-                  padding: "0 6px",
-                  borderRadius: 3,
-                  background: "#5a4200",
-                  color: "#ffd479",
-                  border: "1px solid #9e7500",
-                  fontWeight: 500,
-                }}
+                data-testid="vscode-menu"
+                style={{ position: "relative", display: "inline-flex", flexShrink: 0 }}
+                onMouseEnter={() => setVscodeMenuOpen(true)}
+                onMouseLeave={() => setVscodeMenuOpen(false)}
               >
-                ⚠ VS Code running
+                <button
+                  type="button"
+                  data-testid="vscode-toggle"
+                  disabled={!inSplitShell || busyStarting}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleTogglePanel}
+                  onFocus={() => setVscodeMenuOpen(true)}
+                  aria-label={panelVisible ? "Hide VS Code" : "Show VS Code"}
+                  style={{
+                    ...STATUS_BTN_STYLE,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    padding: "0 5px",
+                    color: vscodeRunning ? "#ffd479" : "inherit",
+                    borderColor: vscodeRunning ? "#9e7500" : STATUS_BTN_STYLE.border,
+                    background: panelVisible ? "rgba(0, 122, 204, 0.35)" : "transparent",
+                    cursor: !inSplitShell || busyStarting ? "default" : "pointer",
+                  }}
+                >
+                  <VscodeIcon />
+                  {busyStarting && <span>…</span>}
+                </button>
+                {vscodeMenuOpen && (
+                  <span
+                    data-testid="vscode-menu-popover"
+                    style={{
+                      position: "absolute",
+                      right: 0,
+                      bottom: "100%",
+                      paddingBottom: 4, // hover bridge between icon and popover
+                      zIndex: 20,
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        padding: 8,
+                        minWidth: 180,
+                        background: "#252526",
+                        border: "1px solid #454545",
+                        borderRadius: 4,
+                        boxShadow: "0 4px 12px rgba(0, 0, 0, 0.5)",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <span data-testid="vscode-running-warning" style={{ color: vscodeRunning ? "#ffd479" : "#aaa" }} title={stopError ?? undefined}>
+                        {busyStarting
+                          ? "Starting VS Code…"
+                          : vscodeRunning
+                            ? `⚠ VS Code server running${latestStats?.vscodeRamMb != null ? ` · ${latestStats.vscodeRamMb}MB` : ""}`
+                            : "VS Code server stopped"}
+                      </span>
+                      {stopError && <span style={{ color: "#ffb3b3" }}>{stopError}</span>}
+                      {inSplitShell && (
+                        <button
+                          type="button"
+                          data-testid="vscode-panel-toggle"
+                          disabled={busyStarting}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={handleTogglePanel}
+                          style={{ ...STATUS_BTN_STYLE, cursor: busyStarting ? "default" : "pointer" }}
+                        >
+                          {panelVisible ? "Hide VS Code" : "Show VS Code"}
+                        </button>
+                      )}
+                      {vscodeRunning && (
+                        <button
+                          type="button"
+                          data-testid="vscode-stop"
+                          disabled={stopping}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => void handleStopVscode()}
+                          title="Stop the background VS Code server"
+                          style={{
+                            ...STATUS_BTN_STYLE,
+                            borderColor: "#9e7500",
+                            color: "#ffd479",
+                            cursor: stopping ? "default" : "pointer",
+                          }}
+                        >
+                          {stopping ? "Stopping…" : "Stop VS Code"}
+                        </button>
+                      )}
+                    </span>
+                  </span>
+                )}
               </span>
-            )}
-            {vscodeRunning && (
-              <button
-                type="button"
-                data-testid="vscode-stop"
-                disabled={stopping}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void handleStopVscode()}
-                title={stopError ?? "Stop the background VS Code server"}
-                style={{
-                  ...STATUS_BTN_STYLE,
-                  borderColor: "#9e7500",
-                  color: "#ffd479",
-                  cursor: stopping ? "default" : "pointer",
-                }}
-              >
-                {stopping ? "Stopping…" : "Stop VS Code"}
-              </button>
-            )}
-            {inSplitShell && (
-              <button
-                type="button"
-                data-testid="vscode-toggle"
-                disabled={busyStarting}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={handleTogglePanel}
-                style={{
-                  ...STATUS_BTN_STYLE,
-                  cursor: busyStarting ? "default" : "pointer",
-                }}
-              >
-                {busyStarting
-                  ? "Starting VS Code…"
-                  : panelVisible
-                    ? `Hide VS Code${latestStats?.vscodeRamMb != null ? ` (${latestStats.vscodeRamMb}MB)` : ""}`
-                    : `Show VS Code${latestStats?.vscodeRamMb != null ? ` (${latestStats.vscodeRamMb}MB)` : ""}`}
-              </button>
             )}
       </div>
     </div>

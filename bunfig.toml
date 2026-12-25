@@ -1,3 +1,5 @@
-# Inline BUN_PUBLIC_* env vars into browser bundles (dev-server.ts).
+# Browser bundles served by dev-server.ts.
 [serve.static]
+# Inline BUN_PUBLIC_* env vars.
 env = "BUN_PUBLIC_*"
+plugins = ["./scripts/bun-dedupe-react.ts"]
