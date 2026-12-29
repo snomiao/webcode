@@ -236,7 +236,7 @@ async function main() {
 
   // 4. front door: dist/ + /_vscode + /_wtx, live-overridden by `bun run dev`
   // (.dev-server.json) without restarting anything.
-  startFrontDoor({
+  const frontDoor = startFrontDoor({
     root: HERE,
     port: SHELL_PORT,
     base: appBase,
@@ -283,6 +283,7 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true; // stop supervisors from respawning during teardown
     console.log("\n[web-code] shutting down…");
+    void frontDoor.stop();
     for (const c of children.values()) c.kill();
     // Drop our tailscale mounts so the tailnet URL doesn't dangle at a dead port.
     const done =
