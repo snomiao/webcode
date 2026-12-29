@@ -166,9 +166,11 @@ export function createGateway(base: string) {
       let stop: (() => Promise<void>) | null = null;
       let hb: ReturnType<typeof setInterval> | undefined;
       let closed = false;
+      let onAbort: () => void;
       const teardown = () => {
         if (closed) return;
         closed = true;
+        req.signal.removeEventListener("abort", onAbort);
         clearInterval(hb);
         void stop?.();
       };
@@ -178,14 +180,23 @@ export function createGateway(base: string) {
             if (!closed) ctrl.enqueue(enc.encode(s));
           };
           const send = (status: unknown) => write(`data: ${JSON.stringify(status)}\n\n`);
-          req.signal.addEventListener("abort", teardown);
+          onAbort = () => {
+            teardown();
+            ctrl.close();
+          };
+          if (req.signal.aborted) return onAbort();
+          req.signal.addEventListener("abort", onAbort);
           const initial = await statusOf(spec);
+          if (closed) return;
           if (initial) send(initial);
           try {
             stop = await watchStatus(spec, (ev) => { if (ev.status) send(ev.status); });
-            if (closed) void stop();
           } catch {
             // worktree not provisioned / watcher unavailable: snapshot only.
+          }
+          if (closed) {
+            await stop?.();
+            return;
           }
           hb = setInterval(() => write(": ping\n\n"), 25_000);
         },
@@ -214,9 +225,12 @@ export function createGateway(base: string) {
    */
   function watchSocket(ws: WatchSocket) {
     const OPEN = 1;
-    const subs = new Map<string, () => Promise<void>>();
+    type Subscription = { stop?: () => Promise<void> };
+    const subs = new Map<string, Subscription>();
+    let closed = false;
     return {
       async message(data: string) {
+        if (closed) return;
         let m: { type?: string; rel?: string };
         try {
           m = JSON.parse(data);
@@ -228,25 +242,35 @@ export function createGateway(base: string) {
         if (!spec) return;
         if (m.type === "sub") {
           if (subs.has(rel)) return;
+          // Reserve before awaiting. Unsub + resub gives the same path a new owner.
+          const sub: Subscription = {};
+          subs.set(rel, sub);
+          const current = () => subs.get(rel) === sub;
           const send = (msg: object) => {
-            if (ws.readyState === OPEN) ws.send(JSON.stringify({ rel, ...msg }));
+            if (current() && ws.readyState === OPEN) ws.send(JSON.stringify({ rel, ...msg }));
           };
-          const initial = await statusOf(spec);
-          if (initial) send({ activity: false, status: initial });
           try {
-            subs.set(rel, await watchStatus(spec, (e) => send(e)));
+            const initial = await statusOf(spec);
+            if (!current()) return;
+            if (initial) send({ activity: false, status: initial });
+            const stop = await watchStatus(spec, send);
+            if (current()) sub.stop = stop;
+            else await stop();
           } catch {
             // not provisioned / watcher unavailable: snapshot only.
+            if (current()) subs.delete(rel);
           }
         } else if (m.type === "unsub") {
-          const unsub = subs.get(rel);
+          const sub = subs.get(rel);
           subs.delete(rel);
-          await unsub?.();
+          await sub?.stop?.();
         }
       },
       async close() {
-        for (const unsub of subs.values()) await unsub();
+        closed = true;
+        const active = [...subs.values()];
         subs.clear();
+        await Promise.all(active.map(sub => sub.stop?.()));
       },
     };
   }

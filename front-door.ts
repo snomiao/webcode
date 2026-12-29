@@ -11,7 +11,7 @@
  * (portless, tailscale serve, wtx, code-server) stay up.
  */
 
-import { existsSync, readFileSync, statSync, watch } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 export const DEV_FILE = ".dev-server.json";
@@ -30,11 +30,22 @@ export function startFrontDoor(opts: {
   const dist = path.join(root, "dist");
   const devFile = path.join(root, DEV_FILE);
 
-  // Dev override, kept in memory and refreshed by a file watch (no per-request IO).
+  // On macOS even a shallow root watch can receive events for the whole tree.
+  // Poll just the marker, keeping all marker I/O off the request path.
   let devPort: number | null = null;
-  const readDev = () => {
+  let devStamp: string | undefined;
+  const pollDev = () => {
     try {
+      const file = statSync(devFile, { throwIfNoEntry: false });
+      const stamp = file && `${file.ino}:${file.mtimeMs}:${file.ctimeMs}:${file.size}`;
+      if (stamp === devStamp) return;
+      if (!file) {
+        devStamp = undefined;
+        devPort = null;
+        return;
+      }
       const { port, pid } = JSON.parse(readFileSync(devFile, "utf8"));
+      devStamp = stamp;
       try {
         process.kill(pid, 0);
         devPort = Number(port) || null;
@@ -42,13 +53,11 @@ export function startFrontDoor(opts: {
         devPort = null; // stale file: that dev process is gone
       }
     } catch {
+      devStamp = undefined; // retry a partial write on the next tick
       devPort = null;
     }
   };
-  readDev();
-  watch(root, (_e, name) => {
-    if (name === DEV_FILE) readDev();
-  });
+  pollDev();
 
   const local = (port: number, u: URL) => new URL(u.pathname + u.search, `http://127.0.0.1:${port}`);
 
@@ -143,5 +152,13 @@ export function startFrontDoor(opts: {
       },
     },
   });
-  return server;
+  const timer = setInterval(pollDev, 2_000);
+  timer.unref();
+  return {
+    port: server.port,
+    stop(closeActiveConnections?: boolean) {
+      clearInterval(timer);
+      return server.stop(closeActiveConnections);
+    },
+  };
 }
