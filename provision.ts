@@ -459,6 +459,8 @@ async function runRepoSetup(
   }
 }
 
+const refreshing = new Set<string>();
+
 /**
  * Fire-and-forget remote refresh for an existing worktree: `git fetch`, then
  * `git pull --ff-only` if it's safe (clean, behind, not ahead), then re-run
@@ -467,7 +469,11 @@ async function runRepoSetup(
  * resulting status change to the live UI. Best-effort — errors are swallowed.
  */
 async function refreshInBackground(folder: string): Promise<void> {
+  if (refreshing.has(folder)) return;
+  refreshing.add(folder);
   try {
+    // Finish writing the response before even spawning Git on a busy host.
+    await new Promise<void>(resolve => setImmediate(resolve));
     await git(folder, ["fetch", "--prune", "origin"]);
     const st = await readStatus(folder);
     if (st.hasUpstream && !st.dirty && st.behind > 0 && st.ahead === 0) {
@@ -478,6 +484,8 @@ async function refreshInBackground(folder: string): Promise<void> {
     }
   } catch {
     // network/auth/lock hiccup — leave the worktree as-is
+  } finally {
+    refreshing.delete(folder);
   }
 }
 
@@ -488,20 +496,17 @@ async function refreshInBackground(folder: string): Promise<void> {
  * per-branch edits are never clobbered. Always reads `tree/main` directly
  * (not `../main`) so branches containing `/` resolve correctly.
  */
-async function seedEnvLocal(spec: RepoSpec, folder: string): Promise<void> {
+export function envSeedSource(spec: RepoSpec, folder: string): string | undefined {
   if (spec.branch === "main") return;
-  const src = path.join(
-    WS_ROOT,
-    spec.owner,
-    spec.repo,
-    "tree",
-    "main",
-    ".env.local",
-  );
-  const dest = path.join(folder, ".env.local");
-  if (!existsSync(src) || existsSync(dest)) return;
+  const src = path.join(folderFor({ ...spec, branch: "main" }), ".env.local");
+  return existsSync(src) && !existsSync(path.join(folder, ".env.local")) ? src : undefined;
+}
+
+async function seedEnvLocal(spec: RepoSpec, folder: string): Promise<void> {
+  const src = envSeedSource(spec, folder);
+  if (!src) return;
   try {
-    await copyFile(src, dest);
+    await copyFile(src, path.join(folder, ".env.local"));
   } catch {
     // best-effort — a locked/disappearing source must not fail provisioning
   }
@@ -518,16 +523,36 @@ type ProvisionJob = {
 const jobs = new Map<string, ProvisionJob>();
 const PROGRESS_THROTTLE_MS = 150;
 
+// A normal independent clone has local Git metadata. Leave linked worktrees
+// and unusual or incomplete layouts to Git itself on the original path.
+export function checkoutIdentity(folder: string): string | undefined {
+  const dir = path.join(folder, ".git");
+  try {
+    const head = path.join(dir, "HEAD");
+    const info = statSync(head);
+    if (!info.isFile() || info.size > 1024
+      || !/^(?:ref: refs\/[^\s]+|[a-f0-9]{40}|[a-f0-9]{64})$/.test(readFileSync(head, "utf8").trim())
+      || !statSync(path.join(dir, "objects")).isDirectory()
+      || !statSync(path.join(dir, "refs")).isDirectory()) return;
+    const meta = statSync(dir);
+    return `${meta.dev}:${meta.ino}:${meta.birthtimeMs}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Ensure the worktree for `spec` exists and is fresh. Never throws —
  * failures are returned as `{ ok:false, action:"error", error }`.
  * `recover` backs up a populated folder that lacks `.git` before cloning.
  * `onProgress` receives clone/setup output while a fresh clone runs.
+ * Clients using "live" get their initial Git snapshot via the status watcher.
  */
 export function provision(
   spec: RepoSpec,
   recover = false,
   onProgress?: (p: ProvisionProgress) => void,
+  status: "inline" | "live" = "inline",
 ): Promise<ProvisionResult> {
   const folder = folderFor(spec);
   const job = jobs.get(folder);
@@ -560,7 +585,7 @@ export function provision(
     };
     // Register before starting so no early update is missed.
     if (onProgress) j.listeners.add(onProgress);
-    j.promise = doProvision(spec, folder, recover, emit).finally(() => {
+    j.promise = doProvision(spec, folder, recover, emit, status).finally(() => {
       if (timer) clearTimeout(timer);
       jobs.delete(folder);
     });
@@ -572,7 +597,12 @@ export function provision(
     listeners.add(onProgress);
     void job.promise.finally(() => listeners.delete(onProgress));
   }
-  return job.promise;
+  if (status === "live") return job.promise;
+  // A regular API caller may have joined a live client's job.
+  return job.promise.then(async result => {
+    if (!result.ok || result.git) return result;
+    return { ...result, git: await statusOf(spec) ?? undefined };
+  });
 }
 
 async function doProvision(
@@ -580,6 +610,7 @@ async function doProvision(
   folder: string,
   recover: boolean,
   emit: (p: ProvisionProgress) => void,
+  status: "inline" | "live",
 ): Promise<ProvisionResult> {
   const base: Omit<ProvisionResult, "action"> & {
     action: ProvisionResult["action"];
@@ -647,13 +678,11 @@ async function doProvision(
       return { ...base, ok: true, action: "cloned", git: git2 };
     }
 
-    // Present: return the current local status immediately, then refresh from
-    // the remote in the BACKGROUND. A `git fetch` on a large, actively-pushed
-    // repo can be slow, and blocking the response on it stalls the editor
-    // opening (and trips the proxy's upstream timeout → 502). The watcher
-    // pushes any pull-induced changes live, so the UI still converges.
+    // The live subscription already runs git status on connect. Avoid doing
+    // the same work before the terminal can open, especially on large trees.
     await seedEnvLocal(spec, folder);
-    const current = await readStatus(folder);
+    const defer = status === "live" && !recover && checkoutIdentity(folder);
+    const current = defer ? undefined : await readStatus(folder);
     void refreshInBackground(folder);
     return { ...base, ok: true, action: "fetched", git: current };
   } catch (e: unknown) {

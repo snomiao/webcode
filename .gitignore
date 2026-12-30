@@ -1,5 +1,6 @@
 node_modules/
 dist/
+/tmp/
 # VS Code serve-web data dir (seeded at runtime)
 .vscode-serve-web/
 # rech / playwright-cli debug artifacts
@@ -11,3 +12,5 @@ dist/
 # Claude Code per-user settings
 .claude/settings.local.json
 .dev-server.json
+# Local launcher override for a rolling WTx upgrade
+.wtx-port

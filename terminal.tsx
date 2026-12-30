@@ -4,19 +4,21 @@
  * proxied at `/_wtx/`, opened in the same local worktree the gateway
  * provisioned.
  *
- * Also injects lazy VS Code controls and a running-VS-Code warning into the
- * bottom status bar, immediately to the left of the "Restart terminal" button.
+ * The shell owns repository status and the optional VS Code pane.
+ * Re-rendering those props keeps the same WTx component and PTY connection.
  */
 
 import { StatusPlugins } from "./status-plugins";
 import { appPath } from "./app-base";
 
 import "@xterm/xterm/css/xterm.css";
-import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { WTx, type TerminalRenderer } from "./lib/wtx/lib/wtx-react/src";
-import { progressView, provisionFromLocation, type Config, type GitStatus, watchStatusLive } from "./provision-client";
+import { attachWebgpu, type GpuState } from "./webgpu";
+import { offerMouseRecovery, setRecoveredMouse, terminalKey, verifyCodex } from "./terminal-mouse";
+import type { Terminal } from "@xterm/xterm";
+import type { GitStatus } from "./provision-client";
 
 interface VscodeStatusResponse {
   running: boolean;
@@ -134,25 +136,14 @@ function ResourceSparkline({
 
 const RENDERER_KEY = "webcode:terminal-renderer";
 
-/**
- * Terminal renderer: `?renderer=dom|webgl` wins, then the saved choice, then
- * DOM (real text for page readers like 10ten; measured cheaper than WebGL for
- * a large, constantly redrawing terminal).
- */
-function initialRenderer(): TerminalRenderer {
-  // The shell page (parent, same origin) carries the user's URL; the
-  // terminal iframe's own URL only has ?repo=.
-  let search = location.search;
-  try {
-    if (window.parent !== window) search = window.parent.location.search + "&" + search.slice(1);
-  } catch {
-    /* cross-origin parent: own URL only */
-  }
-  const param = new URLSearchParams(search).get("renderer");
-  if (param === "dom" || param === "webgl") return param;
+type Renderer = TerminalRenderer | "webgpu";
+
+function initialRenderer(): Renderer {
+  const param = new URLSearchParams(location.search).get("renderer");
+  if (param === "dom" || param === "webgl" || param === "webgpu") return param;
   try {
     const saved = localStorage.getItem(RENDERER_KEY);
-    if (saved === "dom" || saved === "webgl") return saved;
+    if (saved === "dom" || saved === "webgl" || saved === "webgpu") return saved;
   } catch {
     /* storage blocked */
   }
@@ -180,14 +171,37 @@ const STATUS_BTN_STYLE = {
   cursor: "pointer",
 } as const;
 
-function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
-  const [git, setGit] = useState<GitStatus>();
+export interface TerminalPanel {
+  visible: boolean;
+  starting: boolean;
+  toggle: () => void;
+  stopped: () => void;
+}
+
+type TerminalProps = {
+  cwd: string;
+  session?: string;
+  rel: string;
+  git?: GitStatus;
+  panel?: TerminalPanel;
+  onReady: () => void;
+};
+
+function TerminalApp({ cwd, session, rel, git, panel, onReady }: TerminalProps) {
+  // Prioritize the PTY handshake over the status socket, plugins and host
+  // probes. Keep status controls working when the PTY is offline or hidden.
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (ready) {
+      onReady();
+      return;
+    }
+    const fallback = window.setTimeout(() => setReady(true), 1500);
+    return () => window.clearTimeout(fallback);
+  }, [ready, onReady]);
+
   useEffect(() => {
     if (!rel) return;
-    // Embedded terminals receive the shell's subscription via postMessage.
-    const stop = window.parent === window
-      ? watchStatusLive(rel, event => { if (event.status) setGit(event.status); })
-      : undefined;
     // Catch edits below the shallow watch after commands and on return.
     const refresh = () => {
       void fetch(appPath("api/watch/" + rel + "?refresh"), { method: "POST" }).catch(() => {});
@@ -198,25 +212,82 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
     window.addEventListener("focus", refresh);
     window.addEventListener("keydown", onKey, true);
     return () => {
-      stop?.();
       window.removeEventListener("focus", refresh);
       window.removeEventListener("keydown", onKey, true);
     };
   }, [rel]);
-  const hostRef = useRef<HTMLDivElement>(null);
-  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
   const [vscodeRunning, setVscodeRunning] = useState(false);
   const [vscodeStarting, setVscodeStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
-  const [inSplitShell, setInSplitShell] = useState(false);
-  const [panelVisible, setPanelVisible] = useState(false);
-  const [panelStarting, setPanelStarting] = useState(false);
   const [statsHistory, setStatsHistory] = useState<SystemStatsSample[]>([]);
   const [vscodeMenuOpen, setVscodeMenuOpen] = useState(false);
-  const [renderer, setRenderer] = useState<TerminalRenderer>(initialRenderer);
-  const [activeRenderer, setActiveRenderer] = useState<TerminalRenderer>(renderer);
-  const chooseRenderer = (next: TerminalRenderer) => {
+  const host = useRef<HTMLDivElement>(null);
+  const [renderer, setRenderer] = useState<Renderer>(initialRenderer);
+  const [nativeRenderer, setNativeRenderer] = useState<TerminalRenderer>("dom");
+  const [gpu, setGpu] = useState<GpuState>("loading");
+  const [term, setTerm] = useState<Terminal>();
+  const [mouseRecovery, setMouseRecovery] = useState<"available" | "enabled">();
+  const mouseCheck = useRef<AbortController>();
+  const mouseOptOut = "webcode:mouse-off:" + (session || cwd);
+  useEffect(() => () => mouseCheck.current?.abort(), [cwd, session]);
+
+  const recoverMouse = async (current: Terminal, info: { bytes: number; modesRestored: boolean }) => {
+    mouseCheck.current?.abort();
+    const check = mouseCheck.current = new AbortController();
+    // The negotiated size and the first live redraw can follow replay-end.
+    // Give xterm a frame to settle before reading the visible prompt.
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    if (check.signal.aborted) return;
+    if (!offerMouseRecovery(current, info)) {
+      setMouseRecovery(undefined);
+      return;
+    }
+    setMouseRecovery("available");
+    try {
+      if (sessionStorage.getItem(mouseOptOut)) return;
+      const key = session || await terminalKey(cwd);
+      const verified = await verifyCodex(current, key, async () => {
+        const response = await fetch(appPath("api/terminals"), {
+          cache: "no-store", signal: AbortSignal.any([check.signal, AbortSignal.timeout(8000)]),
+        });
+        if (!response.ok) throw new Error("Session information unavailable");
+        return response.json();
+      });
+      if (verified && !check.signal.aborted) setRecoveredMouse(current, true, setMouseRecovery);
+    } catch {
+      // Missing inspection permissions, storage or network: keep the manual button.
+    }
+  };
+  useEffect(() => {
+    if (!term || !mouseRecovery) return;
+    const subscription = term.onWriteParsed(() => {
+      // The write callback can enable reporting in the same batch. Read
+      // the latest state so an old subscription cannot hide the Undo button.
+      const mode = term.modes.mouseTrackingMode;
+      const normal = term.buffer.active.type === "normal";
+      setMouseRecovery(state => normal && mode === (state === "enabled" ? "vt200" : "none")
+        ? state : undefined);
+    });
+    return () => subscription.dispose();
+  }, [term, mouseRecovery]);
+  // WTx publishes its terminal after notifying us of the initial renderer.
+  // Read it after mount and only accept the terminal belonging to this pane.
+  const onRendererChange = useCallback((mode: TerminalRenderer) => {
+    setNativeRenderer(mode);
+    queueMicrotask(() => {
+      const current = (window as Window & { __term?: Terminal }).__term;
+      if (current?.element && host.current?.contains(current.element)) setTerm(current);
+    });
+  }, []);
+  useLayoutEffect(() => {
+    if (!ready || renderer !== "webgpu" || nativeRenderer !== "dom") return;
+    if (term) return attachWebgpu(term, setGpu);
+    setGpu("unavailable");
+  }, [ready, renderer, nativeRenderer, term]);
+
+  const activeRenderer = renderer === "webgpu" && gpu === "active" ? "webgpu" : nativeRenderer;
+  const chooseRenderer = (next: Renderer) => {
     setRenderer(next);
     try {
       localStorage.setItem(RENDERER_KEY, next);
@@ -249,62 +320,10 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
     }
   }, []);
 
-  // Mount a flex slot inside WTx's bottom status bar, right before the
-  // "Restart terminal" button, without modifying the lib/wtx submodule.
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    const bar = host.querySelector<HTMLElement>('[data-testid="wtx-status-bar"]');
-    if (!bar) return;
-    const container = document.createElement("div");
-    container.dataset.testid = "vscode-status-controls";
-    container.style.marginLeft = "auto";
-    container.style.display = "flex";
-    container.style.alignItems = "center";
-    container.style.gap = "6px";
-    container.style.flexShrink = "0";
-    const restartBtn = bar.querySelector('[data-testid="wtx-restart"]');
-    if (restartBtn) bar.insertBefore(container, restartBtn);
-    else bar.appendChild(container);
-    setSlot(container);
-    return () => {
-      container.remove();
-      setSlot(null);
-    };
-  }, []);
-
-  // Bridge with parent shell.ts when embedded in split mode (?ui=both).
-  useEffect(() => {
-    if (window.parent === window) return;
-    const onMessage = (ev: MessageEvent) => {
-      if (ev.origin !== location.origin) return;
-      const data = ev.data as {
-        type?: string;
-        visible?: boolean;
-        starting?: boolean;
-        split?: boolean;
-        git?: GitStatus;
-      } | null;
-      if (!data || typeof data.type !== "string") return;
-      if (data.type === "webcode:git" && ev.source === window.parent && data.git) {
-        setGit(data.git);
-      } else if (data.type === "webcode:vscode-panel") {
-        setInSplitShell(Boolean(data.split));
-        setPanelVisible(Boolean(data.visible));
-        setPanelStarting(Boolean(data.starting));
-      } else if (data.type === "webcode:vscode-status-refresh") {
-        void refreshVscodeStatus();
-      }
-    };
-    window.addEventListener("message", onMessage);
-    window.parent.postMessage({ type: "webcode:term-ready" }, location.origin);
-    return () => window.removeEventListener("message", onMessage);
-  }, [refreshVscodeStatus]);
-
   // Poll VS Code running status and host resource stats so the status bar
   // always warns if VS Code is running or if CPU/RAM/Swap/Disk exceeds 80%.
   useEffect(() => {
-    void refreshVscodeStatus();
+    if (!ready) return;
     void refreshSystemStats();
     const interval = window.setInterval(() => {
       if (!document.hidden) {
@@ -323,15 +342,12 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [refreshVscodeStatus, refreshSystemStats]);
+  }, [ready, refreshVscodeStatus, refreshSystemStats]);
 
-  const handleTogglePanel = () => {
-    if (window.parent === window) return;
-    window.parent.postMessage(
-      { type: panelVisible ? "webcode:vscode-hide" : "webcode:vscode-show" },
-      location.origin,
-    );
-  };
+  // Refresh once on mount and when a VS Code start attempt finishes.
+  useEffect(() => {
+    if (ready && !panel?.starting) void refreshVscodeStatus();
+  }, [ready, panel?.starting, refreshVscodeStatus]);
 
   const handleStopVscode = async () => {
     if (stopping) return;
@@ -346,9 +362,7 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
       };
       setVscodeRunning(Boolean(data.running));
       if (!data.running) {
-        if (window.parent !== window) {
-          window.parent.postMessage({ type: "webcode:vscode-stopped" }, location.origin);
-        }
+        panel?.stopped();
       } else if (data.error) {
         setStopError(data.error);
       }
@@ -360,7 +374,10 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
     }
   };
 
-  const busyStarting = panelStarting || vscodeStarting;
+  const inSplitShell = !!panel;
+  const panelVisible = panel?.visible;
+  const handleTogglePanel = panel?.toggle;
+  const busyStarting = panel?.starting || vscodeStarting;
   const latestStats = statsHistory[statsHistory.length - 1] ?? null;
   const highResources = latestStats
     ? RESOURCE_META.filter((m) => {
@@ -374,9 +391,17 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
     : "";
 
   return (
-    <div ref={hostRef} style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%" }}>
-      <div style={{ flex: 1, minHeight: 0 }}>
-        <WTx wsUrl={appPath("_wtx/")} cwd={cwd} renderer={renderer} onRendererChange={setActiveRenderer} />
+    <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%" }}>
+      <div ref={host} style={{ flex: 1, minHeight: 0 }}>
+        <WTx
+          wsUrl={appPath("_wtx/")}
+          cwd={cwd}
+          session={session}
+          renderer={renderer === "webgl" ? "webgl" : "dom"}
+          onRendererChange={onRendererChange}
+          onReplayEnd={recoverMouse}
+          onActivity={ready ? undefined : () => setReady(true)}
+        />
       </div>
       <div
         data-wtx-status-bar
@@ -392,215 +417,219 @@ function TerminalApp({ cwd, rel }: { cwd: string; rel: string }) {
           color: "#ccc",
         }}
       >
-        {rel && <StatusPlugins git={git} rel={rel} />}
-        {latestStats && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, overflowX: "auto", whiteSpace: "nowrap" }}>
+          {ready && rel && <StatusPlugins git={git} rel={rel} />}
+          {latestStats && (
+            <span
+              data-testid="system-usage-status"
+              title={statsTooltip}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                height: 18,
+                padding: "0 6px",
+                borderRadius: 3,
+                background: criticalResource
+                  ? "#5c1b1b"
+                  : highResources.length > 0
+                    ? "#5a4200"
+                    : "rgba(128, 128, 128, 0.15)",
+                color: criticalResource
+                  ? "#ffb3b3"
+                  : highResources.length > 0
+                    ? "#ffd479"
+                    : "inherit",
+                border: `1px solid ${
+                  criticalResource
+                    ? "#b53c3c"
+                    : highResources.length > 0
+                      ? "#9e7500"
+                      : "rgba(128, 128, 128, 0.35)"
+                }`,
+                fontWeight: highResources.length > 0 ? 500 : 400,
+              }}
+            >
+              <ResourceSparkline
+                history={statsHistory}
+                activeKeys={RESOURCE_META.map((m) => m.key)}
+              />
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                {RESOURCE_META.map((m) => {
+                  const v = latestStats[m.key];
+                  if (v === null) return null;
+                  const high = v > HIGH_USAGE_THRESHOLD;
+                  return (
+                    <span
+                      key={m.key}
+                      style={{
+                        color: high ? m.color : undefined,
+                        opacity: high ? 1 : 0.8,
+                        fontWeight: high ? 600 : 400,
+                      }}
+                    >
+                      {m.label} {v}%
+                    </span>
+                  );
+                })}
+              </span>
+            </span>
+          )}
+        </div>
+        <a href={appPath("_dev/")} target={session ? "_self" : "_blank"} rel="noopener"
+          title="Manage terminal sessions" style={{ color: "inherit", textDecoration: "none" }}>Sessions</a>
+        <select
+          aria-label="Terminal renderer"
+          data-testid="terminal-renderer"
+          data-active={activeRenderer}
+          value={renderer}
+          onChange={e => {
+            chooseRenderer(e.target.value as Renderer);
+            term?.focus();
+          }}
+          title="Terminal renderer. Choose DOM for page readers and text extensions."
+          style={{ ...STATUS_BTN_STYLE, padding: "0 3px", colorScheme: "dark" }}
+        >
+          <option value="dom">DOM</option>
+          <option value="webgpu">{renderer === "webgpu" && gpu !== "active"
+            ? gpu === "loading" ? "DOM → WebGPU" : "DOM (WebGPU unavailable)"
+            : "WebGPU"}</option>
+          <option value="webgl">{renderer === "webgl" && nativeRenderer !== "webgl"
+            ? "DOM (WebGL unavailable)" : "WebGL"}</option>
+        </select>
+        {term && mouseRecovery && (
+          <button
+            type="button"
+            data-testid="restore-terminal-mouse"
+            style={STATUS_BTN_STYLE}
+            title={mouseRecovery === "enabled"
+              ? "Stop forwarding wheel events and clicks to this program"
+              : "For a full-screen program still running after reconnect. Forward wheel events and clicks to it in this tab."}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => {
+              mouseCheck.current?.abort();
+              const enable = mouseRecovery === "available";
+              if (!setRecoveredMouse(term, enable, setMouseRecovery)) return;
+              try {
+                if (enable) sessionStorage.removeItem(mouseOptOut);
+                else sessionStorage.setItem(mouseOptOut, "1");
+              } catch { /* a storage restriction affects only the next refresh */ }
+              term.focus();
+            }}
+          >
+            {mouseRecovery === "enabled" ? "Undo mouse restore" : "Restore mouse"}
+          </button>
+        )}
+        {(inSplitShell || vscodeRunning) && (
           <span
-            data-testid="system-usage-status"
-            title={statsTooltip}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              height: 18,
-              padding: "0 6px",
-              borderRadius: 3,
-                  background: criticalResource
-                    ? "#5c1b1b"
-                    : highResources.length > 0
-                      ? "#5a4200"
-                      : "rgba(128, 128, 128, 0.15)",
-                  color: criticalResource
-                    ? "#ffb3b3"
-                    : highResources.length > 0
-                      ? "#ffd479"
-                      : "inherit",
-                  border: `1px solid ${
-                    criticalResource
-                      ? "#b53c3c"
-                      : highResources.length > 0
-                        ? "#9e7500"
-                        : "rgba(128, 128, 128, 0.35)"
-                  }`,
-                  fontWeight: highResources.length > 0 ? 500 : 400,
+            data-testid="vscode-menu"
+            style={{ position: "relative", display: "inline-flex", flexShrink: 0 }}
+            onMouseEnter={() => setVscodeMenuOpen(true)}
+            onMouseLeave={() => setVscodeMenuOpen(false)}
+          >
+            <button
+              type="button"
+              data-testid="vscode-toggle"
+              disabled={!inSplitShell || busyStarting}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleTogglePanel}
+              onFocus={() => setVscodeMenuOpen(true)}
+              aria-label={panelVisible ? "Hide VS Code" : "Show VS Code"}
+              style={{
+                ...STATUS_BTN_STYLE,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                padding: "0 5px",
+                color: vscodeRunning ? "#ffd479" : "inherit",
+                borderColor: vscodeRunning ? "#9e7500" : STATUS_BTN_STYLE.border,
+                background: panelVisible ? "rgba(0, 122, 204, 0.35)" : "transparent",
+                cursor: !inSplitShell || busyStarting ? "default" : "pointer",
+              }}
+            >
+              <VscodeIcon />
+              {busyStarting && <span>…</span>}
+            </button>
+            {vscodeMenuOpen && (
+              <span
+                data-testid="vscode-menu-popover"
+                style={{
+                  position: "absolute",
+                  right: 0,
+                  bottom: "100%",
+                  paddingBottom: 4, // hover bridge between icon and popover
+                  zIndex: 20,
                 }}
               >
-                <ResourceSparkline
-                  history={statsHistory}
-                  activeKeys={RESOURCE_META.map((m) => m.key)}
-                />
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                  {RESOURCE_META.map((m) => {
-                    const v = latestStats[m.key];
-                    if (v === null) return null;
-                    const high = v > HIGH_USAGE_THRESHOLD;
-                    return (
-                      <span
-                        key={m.key}
-                        style={{
-                          color: high ? m.color : undefined,
-                          opacity: high ? 1 : 0.8,
-                          fontWeight: high ? 600 : 400,
-                        }}
-                      >
-                        {m.label} {v}%
-                      </span>
-                    );
-                  })}
+                <span
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: 8,
+                    minWidth: 180,
+                    background: "#252526",
+                    border: "1px solid #454545",
+                    borderRadius: 4,
+                    boxShadow: "0 4px 12px rgba(0, 0, 0, 0.5)",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  <span data-testid="vscode-running-warning" style={{ color: vscodeRunning ? "#ffd479" : "#aaa" }} title={stopError ?? undefined}>
+                    {busyStarting
+                      ? "Starting VS Code…"
+                      : vscodeRunning
+                        ? `⚠ VS Code server running${latestStats?.vscodeRamMb != null ? ` · ${latestStats.vscodeRamMb}MB` : ""}`
+                        : "VS Code server stopped"}
+                  </span>
+                  {stopError && <span style={{ color: "#ffb3b3" }}>{stopError}</span>}
+                  {inSplitShell && (
+                    <button
+                      type="button"
+                      data-testid="vscode-panel-toggle"
+                      disabled={busyStarting}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleTogglePanel}
+                      style={{ ...STATUS_BTN_STYLE, cursor: busyStarting ? "default" : "pointer" }}
+                    >
+                      {panelVisible ? "Hide VS Code" : "Show VS Code"}
+                    </button>
+                  )}
+                  {vscodeRunning && (
+                    <button
+                      type="button"
+                      data-testid="vscode-stop"
+                      disabled={stopping}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void handleStopVscode()}
+                      title="Stop the background VS Code server"
+                      style={{
+                        ...STATUS_BTN_STYLE,
+                        borderColor: "#9e7500",
+                        color: "#ffd479",
+                        cursor: stopping ? "default" : "pointer",
+                      }}
+                    >
+                      {stopping ? "Stopping…" : "Stop VS Code"}
+                    </button>
+                  )}
                 </span>
               </span>
             )}
-            <button
-              type="button"
-              data-testid="terminal-renderer"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => chooseRenderer(renderer === "webgl" ? "dom" : "webgl")}
-              title={
-                activeRenderer === "dom"
-                  ? `DOM renderer (default): real text, works with page readers like 10ten.${renderer === "webgl" ? " WebGL is unavailable here." : ""} Click for WebGL.`
-                  : "WebGL renderer: draws on the GPU; page readers like 10ten can't see the text. Click for DOM."
-              }
-              style={{ ...STATUS_BTN_STYLE, padding: "0 6px" }}
-            >
-              {activeRenderer === "dom" ? "DOM" : "WebGL"}
-            </button>
-            {(inSplitShell || vscodeRunning) && (
-              <span
-                data-testid="vscode-menu"
-                style={{ position: "relative", display: "inline-flex", flexShrink: 0 }}
-                onMouseEnter={() => setVscodeMenuOpen(true)}
-                onMouseLeave={() => setVscodeMenuOpen(false)}
-              >
-                <button
-                  type="button"
-                  data-testid="vscode-toggle"
-                  disabled={!inSplitShell || busyStarting}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={handleTogglePanel}
-                  onFocus={() => setVscodeMenuOpen(true)}
-                  aria-label={panelVisible ? "Hide VS Code" : "Show VS Code"}
-                  style={{
-                    ...STATUS_BTN_STYLE,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                    padding: "0 5px",
-                    color: vscodeRunning ? "#ffd479" : "inherit",
-                    borderColor: vscodeRunning ? "#9e7500" : STATUS_BTN_STYLE.border,
-                    background: panelVisible ? "rgba(0, 122, 204, 0.35)" : "transparent",
-                    cursor: !inSplitShell || busyStarting ? "default" : "pointer",
-                  }}
-                >
-                  <VscodeIcon />
-                  {busyStarting && <span>…</span>}
-                </button>
-                {vscodeMenuOpen && (
-                  <span
-                    data-testid="vscode-menu-popover"
-                    style={{
-                      position: "absolute",
-                      right: 0,
-                      bottom: "100%",
-                      paddingBottom: 4, // hover bridge between icon and popover
-                      zIndex: 20,
-                    }}
-                  >
-                    <span
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 6,
-                        padding: 8,
-                        minWidth: 180,
-                        background: "#252526",
-                        border: "1px solid #454545",
-                        borderRadius: 4,
-                        boxShadow: "0 4px 12px rgba(0, 0, 0, 0.5)",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      <span data-testid="vscode-running-warning" style={{ color: vscodeRunning ? "#ffd479" : "#aaa" }} title={stopError ?? undefined}>
-                        {busyStarting
-                          ? "Starting VS Code…"
-                          : vscodeRunning
-                            ? `⚠ VS Code server running${latestStats?.vscodeRamMb != null ? ` · ${latestStats.vscodeRamMb}MB` : ""}`
-                            : "VS Code server stopped"}
-                      </span>
-                      {stopError && <span style={{ color: "#ffb3b3" }}>{stopError}</span>}
-                      {inSplitShell && (
-                        <button
-                          type="button"
-                          data-testid="vscode-panel-toggle"
-                          disabled={busyStarting}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={handleTogglePanel}
-                          style={{ ...STATUS_BTN_STYLE, cursor: busyStarting ? "default" : "pointer" }}
-                        >
-                          {panelVisible ? "Hide VS Code" : "Show VS Code"}
-                        </button>
-                      )}
-                      {vscodeRunning && (
-                        <button
-                          type="button"
-                          data-testid="vscode-stop"
-                          disabled={stopping}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => void handleStopVscode()}
-                          title="Stop the background VS Code server"
-                          style={{
-                            ...STATUS_BTN_STYLE,
-                            borderColor: "#9e7500",
-                            color: "#ffd479",
-                            cursor: stopping ? "default" : "pointer",
-                          }}
-                        >
-                          {stopping ? "Stopping…" : "Stop VS Code"}
-                        </button>
-                      )}
-                    </span>
-                  </span>
-                )}
-              </span>
-            )}
+          </span>
+        )}
       </div>
     </div>
   );
 }
 
-async function main() {
-  const root = createRoot(document.getElementById("root")!);
-  const status = document.getElementById("status")!;
+export type RenderTerminal = (git?: GitStatus, panel?: TerminalPanel) => void;
 
-  let cfg: Config;
-  try {
-    cfg = await (await fetch(appPath("__config"))).json();
-  } catch (e) {
-    status.textContent = `Could not load /__config: ${e}`;
-    return;
-  }
-
-  // Repo path arrives as `?repo=<owner>/<repo>/tree/<branch>` (the shell
-  // hands off here so terminal.html is served at a clean URL).
-  const rel = new URLSearchParams(location.search).get("repo") ?? "";
-  let cwd: string;
-  if (!rel) {
-    cwd = cfg.wsRoot;
-  } else {
-    const view = progressView(status, rel);
-    const res = await provisionFromLocation(rel, false, view.update);
-    view.stop();
-    if (!res.ok) {
-      status.textContent = `Could not provision ${rel}: ${res.error ?? "error"}`;
-      return;
-    }
-    cwd = res.folder;
-  }
-
-  status.hidden = true;
-  root.render(
+export function mountTerminal(host: HTMLElement, cwd: string, rel: string, onReady: () => void, session?: string): RenderTerminal {
+  const root = createRoot(host);
+  return (git, panel) => root.render(
     <StrictMode>
-      <TerminalApp cwd={cwd} rel={rel} />
+      <TerminalApp cwd={cwd} session={session} rel={rel} git={git} panel={panel} onReady={onReady} />
     </StrictMode>,
   );
 }
-
-main();

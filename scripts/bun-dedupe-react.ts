@@ -11,6 +11,7 @@ const root = path.join(import.meta.dir, "..");
 export default {
   name: "dedupe-react",
   setup(build) {
-    build.onResolve({ filter: /^react(-dom)?(\/.*)?$/ }, (args) => ({ path: Bun.resolveSync(args.path, root) }));
+    // Match vite.config.ts. The GPU addons need the root build of xterm.
+    build.onResolve({ filter: /^(react(-dom)?(\/.*)?|@xterm\/.*)$/ }, (args) => ({ path: Bun.resolveSync(args.path, root) }));
   },
 } satisfies BunPlugin;

@@ -14,6 +14,7 @@
 
 import { appPath } from "./app-base";
 import { repoPath } from "./repo-route";
+import type { RenderTerminal } from "./terminal";
 
 import {
   createBranchFromLocation,
@@ -22,7 +23,7 @@ import {
   provisionFromLocation,
   statusNote,
   watchStatusLive,
-  type Config,
+  workspaceRoot,
   type GitStatus,
 } from "./provision-client";
 
@@ -54,23 +55,52 @@ function esc(s: string): string {
 // UI selector: `?ui=both` (the default) shows the web terminal and VS Code
 // side by side, `?ui=vscode` only VS Code, `?ui=wtx` only the terminal.
 const UI = new URLSearchParams(location.search).get("ui") || "both";
-const SPLIT = UI === "both";
+let showTerminal: ((folder: string, onReady: () => void) => Promise<void>) | undefined;
+let renderTerminal: RenderTerminal | undefined;
 
 async function main() {
-  // The terminal lives on its own page (terminal.html, a React/xterm bundle)
-  // to keep the VS Code path a dependency-free iframe shell; `?ui=wtx` routes
-  // there preserving the repo path so the same /api/repo provisioning applies.
-  if (UI === "wtx") {
-    // Hand off to the terminal page (a separate React/xterm bundle), passing
-    // the repo path as `?repo=` so terminal.html is reached at a clean URL
-    // (vite's SPA fallback otherwise wouldn't serve it under a repo path).
-    const rel = repoPathFromLocation();
-    location.replace(appPath(`terminal.html?repo=${encodeURIComponent(rel)}`));
+  const rel = repoPathFromLocation();
+  const msg = document.getElementById("msg") as HTMLDivElement;
+  if (rel === "_dev" || rel === "_dev/") {
+    const key = new URLSearchParams(location.search).get("session");
+    document.title = key ? `${key} · Webcode` : "Terminal sessions · Webcode";
+    try {
+      if (key) {
+        // An explicit WTx key is attach-only. A stale link must never
+        // provision a checkout or create a new shell.
+        const { mountTerminal } = await import("./terminal");
+        const host = document.getElementById("term")!;
+        msg.hidden = true;
+        host.hidden = false;
+        mountTerminal(host, "", "", () => {}, key)();
+      } else {
+        const { showSessions } = await import("./sessions");
+        showSessions();
+      }
+    } catch {
+      msg.textContent = "Unable to load the session manager. Reload to try again.";
+    }
     return;
   }
-
-  const msg = document.getElementById("msg") as HTMLDivElement;
   const frame = document.getElementById("frame") as HTMLIFrameElement;
+  if (UI === "both" || UI === "wtx") {
+    // Start the import alongside provisioning. Keep the host hidden and the
+    // PTY disconnected until the shell has a server-confirmed directory.
+    const host = document.getElementById("term")!;
+    const bundle = import("./terminal").catch(error => ({ error }));
+    showTerminal = async (folder, onReady) => {
+      const loaded = await bundle;
+      if ("error" in loaded) {
+        setStatus(msg, `Could not load the terminal: ${esc(String(loaded.error))}`);
+        return;
+      }
+      msg.hidden = true;
+      host.hidden = false;
+      renderTerminal = loaded.mountTerminal(host, folder, rel, onReady);
+      updateTerminal();
+      if (UI === "both") wireDivider();
+    };
+  }
 
   // Force VS Code Web to use its built-in English NLS. With a non-English
   // OS locale (e.g. ja_JP) VS Code resolves the locale from `navigator.
@@ -79,18 +109,10 @@ async function main() {
   // CORS-blocked from the webcode origin, which aborts the workbench
   // bootstrap (blank editor, empty tree). The cookie rides the iframe's
   // own request so the editor sees `en` before computing the NLS URL.
-  localStorage.setItem("vscode.nls.locale", "en");
-  document.cookie = `vscode.nls.locale=en;path=${appPath()};max-age=3153600000`;
-
-  let cfg: Config;
-  try {
-    cfg = await (await fetch(appPath("__config"))).json();
-  } catch (e) {
-    setStatus(msg, `Could not load /__config: ${e}`);
-    return;
+  if (UI !== "wtx") {
+    localStorage.setItem("vscode.nls.locale", "en");
+    document.cookie = `vscode.nls.locale=en;path=${appPath()};max-age=3153600000`;
   }
-
-  const rel = repoPathFromLocation();
 
   // Tag this tab with a unique, discoverable name so a duplicate tab can focus
   // *this* one via window.open("", name). Keyed by repo so it's human-meaningful.
@@ -98,7 +120,20 @@ async function main() {
 
   // Bare ws root: open it directly, no provisioning.
   if (!rel) {
-    openVscode(frame, msg, cfg.wsRoot);
+    try {
+      openWorkspace(frame, msg, await workspaceRoot());
+    } catch (e) {
+      setStatus(msg, `Could not load /__config: ${esc(String(e))}`);
+    }
+    return;
+  }
+
+  // On repeat visits the gateway has already revalidated the checkout. Never
+  // accept a directory supplied via a query parameter or browser storage.
+  const checkout = document.getElementById("term")?.dataset.checkout;
+  if (checkout) {
+    setTitle(rel);
+    openWorkspace(frame, msg, decodeURIComponent(checkout));
     return;
   }
 
@@ -119,29 +154,32 @@ async function main() {
       offerCreateBranch(msg, frame, rel, branch);
       return;
     }
+    // Only a failed request without a server-provided path needs the root.
+    let folder = result.folder;
+    if (!folder) {
+      try {
+        folder = `${await workspaceRoot()}/${rel}`;
+      } catch (e) {
+        setStatus(msg, `<pre>${esc(result.error ?? "Could not provision")}\nCould not load /__config: ${esc(String(e))}</pre>`);
+        return;
+      }
+    }
     // The remote repo is missing (or not visible to this host's git
     // credentials) → show the error plus a "Create private repo" action.
     if (result.reason === "repo-not-found") {
-      offerCreateRepo(msg, frame, rel, result.folder || `${cfg.wsRoot}/${rel}`, result.error);
+      offerCreateRepo(msg, frame, rel, folder, result.error);
       return;
     }
     // Any other failure (backend down, bad/non-JSON response, network): show
     // the error but still offer to open VS Code at the expected worktree path,
     // so a flaky/dead provisioner never fully blocks you.
-    offerOpenAnyway(
-      msg,
-      frame,
-      rel,
-      result.folder || `${cfg.wsRoot}/${rel}`,
-      result.error,
-    );
+    offerOpenAnyway(msg, frame, rel, folder, result.error);
     return;
   }
 
   setTitle(rel, result.git);
-  liveTitle(rel);
   setStatus(msg, `${esc(statusNote(result, rel))}. Opening…`);
-  openVscode(frame, msg, result.folder);
+  openWorkspace(frame, msg, result.folder);
 }
 
 /**
@@ -241,14 +279,12 @@ document.addEventListener("visibilitychange", () => {
  */
 function liveTitle(rel: string) {
   TS.rel = rel;
-  // Live status is a non-essential enhancement — never let it block opening the
-  // editor. (A throw here would otherwise skip openVscode and leave the shell
-  // stuck on "Provisioning…".)
+  // A failed status subscription must not unmount the terminal.
   try {
     watchStatusLive(rel, (ev) => {
       if (ev.status) {
         TS.git = ev.status;
-        postToTerminal({ type: "webcode:git", git: TS.git });
+        updateTerminal();
       }
       if (ev.presence != null) {
         // We're a duplicate when another tab is the canonical (primary) one.
@@ -339,9 +375,11 @@ function offerOpenAnyway(
   msg
     .querySelector<HTMLButtonElement>("#open-anyway")
     ?.addEventListener("click", () => {
+      // This VS Code fallback may use a path inferred from a failed request.
+      // Never pass it to the PTY as a provisioned directory.
+      showTerminal = undefined;
       setTitle(rel);
-      liveTitle(rel);
-      openVscode(frame, msg, folder);
+      openWorkspace(frame, msg, folder);
     });
 }
 
@@ -372,9 +410,8 @@ function offerCreateBranch(
       return;
     }
     setTitle(rel, r.git);
-    liveTitle(rel);
     setStatus(msg, `${esc(statusNote(r, rel))}. Opening…`);
-    openVscode(frame, msg, r.folder);
+    openWorkspace(frame, msg, r.folder);
   });
 }
 
@@ -412,9 +449,8 @@ function offerCreateRepo(
       return;
     }
     setTitle(rel, r.git);
-    liveTitle(rel);
     setStatus(msg, `${esc(statusNote(r, rel))}. Opening…`);
-    openVscode(frame, msg, r.folder);
+    openWorkspace(frame, msg, r.folder);
   });
 }
 
@@ -441,7 +477,7 @@ function offerRecovery(
     `<button id="open-existing">Open existing files</button>`);
   msg.querySelector("#open-existing")?.addEventListener("click", () => {
     setTitle(rel);
-    openVscode(frame, msg, folder);
+    openWorkspace(frame, msg, folder, false);
   });
   msg.querySelector("#recover")?.addEventListener("click", async () => {
     const view = progressView(msg, rel);
@@ -458,8 +494,7 @@ function offerRecovery(
     setStatus(msg, `<strong>Checkout ready</strong>${backupNote}<button id="open-recovered">Open VS Code</button>`);
     msg.querySelector("#open-recovered")?.addEventListener("click", () => {
       setTitle(rel, result.git);
-      liveTitle(rel);
-      openVscode(frame, msg, result.folder);
+      openWorkspace(frame, msg, result.folder);
     });
   });
 }
@@ -470,20 +505,14 @@ let activeMsg: HTMLElement | null = null;
 let vscodeVisible = false;
 let vscodeLoaded = false;
 let vscodeStarting = false;
-let messageBridgeReady = false;
 
-function postToTerminal(payload: Record<string, unknown>) {
-  const term = document.getElementById("term") as HTMLIFrameElement | null;
-  term?.contentWindow?.postMessage(payload, location.origin);
-}
-
-function notifyPanelState() {
-  postToTerminal({
-    type: "webcode:vscode-panel",
+function updateTerminal() {
+  renderTerminal?.(TS.git, UI === "both" ? {
     visible: vscodeVisible,
     starting: vscodeStarting,
-    split: SPLIT,
-  });
+    toggle: () => vscodeVisible ? hideVscodePane(false) : void showVscodePane(),
+    stopped: () => hideVscodePane(true),
+  } : undefined);
 }
 
 async function showVscodePane() {
@@ -495,16 +524,16 @@ async function showVscodePane() {
 
   vscodeVisible = true;
   vscodePane.hidden = false;
-  if (SPLIT) {
+  if (showTerminal) {
     divider.hidden = false;
     panes.classList.add("split");
   }
   if (activeMsg) activeMsg.hidden = true;
-  notifyPanelState();
 
   if (vscodeLoaded && activeFrame.src && activeFrame.src !== "about:blank") {
     vscodeStatus.hidden = true;
     activeFrame.hidden = false;
+    updateTerminal();
     return;
   }
   if (vscodeStarting) return;
@@ -513,7 +542,7 @@ async function showVscodePane() {
   vscodeStatus.innerHTML = "Starting VS Code…";
   vscodeStatus.hidden = false;
   activeFrame.hidden = true;
-  notifyPanelState();
+  updateTerminal();
 
   try {
     const res = await fetch(appPath("api/vscode/start"), { method: "POST" });
@@ -521,13 +550,8 @@ async function showVscodePane() {
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `HTTP ${res.status}`);
     }
-    if (!vscodeVisible) {
-      // User hid the pane while VS Code was starting; keep iframe unloaded
-      // until they click Show again, and refresh status bar so the running
-      // warning appears immediately.
-      postToTerminal({ type: "webcode:vscode-status-refresh" });
-      return;
-    }
+    // A panel hidden during startup stays unloaded until the next Show.
+    if (!vscodeVisible) return;
     const targetUrl = appPath(`_vscode/?folder=${encodeURIComponent(toVscodePath(activeFolder))}`);
     vscodeStatus.innerHTML = "Loading VS Code…";
     activeFrame.addEventListener(
@@ -540,14 +564,13 @@ async function showVscodePane() {
     activeFrame.src = targetUrl;
     activeFrame.hidden = false;
     vscodeLoaded = true;
-    postToTerminal({ type: "webcode:vscode-status-refresh" });
   } catch (e) {
     vscodeStatus.innerHTML =
       `<strong>Could not start VS Code</strong>` +
       `<pre>${esc(e instanceof Error ? e.message : String(e))}</pre>` +
       `<div style="display:flex;gap:.5rem">` +
       `<button id="vscode-retry">Retry</button>` +
-      (SPLIT ? `<button id="vscode-close">Hide panel</button>` : "") +
+      (showTerminal ? `<button id="vscode-close">Hide panel</button>` : "") +
       `</div>`;
     vscodeStatus.querySelector("#vscode-retry")?.addEventListener("click", () => {
       void showVscodePane();
@@ -557,7 +580,7 @@ async function showVscodePane() {
     });
   } finally {
     vscodeStarting = false;
-    notifyPanelState();
+    updateTerminal();
   }
 }
 
@@ -577,48 +600,28 @@ function hideVscodePane(unload: boolean) {
     activeFrame.hidden = true;
     vscodeLoaded = false;
   }
-  notifyPanelState();
+  updateTerminal();
 }
 
-function installMessageBridge() {
-  if (messageBridgeReady) return;
-  messageBridgeReady = true;
-  window.addEventListener("message", (ev) => {
-    if (ev.origin !== location.origin) return;
-    const msg = ev.data as { type?: string } | null;
-    if (!msg || typeof msg.type !== "string") return;
-    if (msg.type === "webcode:term-ready") {
-      if (TS.git) postToTerminal({ type: "webcode:git", git: TS.git });
-      notifyPanelState();
-    } else if (msg.type === "webcode:vscode-show") {
-      void showVscodePane();
-    } else if (msg.type === "webcode:vscode-hide") {
-      hideVscodePane(false);
-    } else if (msg.type === "webcode:vscode-stopped") {
-      hideVscodePane(true);
-    }
-  });
-}
-
-function openVscode(
+function openWorkspace(
   frame: HTMLIFrameElement,
   msg: HTMLElement,
   folder: string,
+  watchGit = true,
 ) {
   activeFolder = folder;
   activeFrame = frame;
   activeMsg = msg;
-  installMessageBridge();
 
-  if (SPLIT) {
-    // Default (?ui=both): show only the terminal full-width; keep the
-    // right-side VS Code panel hidden and unloaded until the user clicks
-    // "Show VS Code" in the status bar.
-    msg.hidden = true;
-    openTerminal();
+  const startStatus = () => {
+    if (watchGit && TS.rel) liveTitle(TS.rel);
+  };
+  if (showTerminal) {
+    void showTerminal(folder, startStatus);
     return;
   }
 
+  startStatus();
   // Explicit `?ui=vscode`: start and show VS Code immediately.
   void showVscodePane();
 }
@@ -627,22 +630,10 @@ const SPLIT_KEY = "webcode.split";
 const SPLIT_DEFAULT = 40;
 let dividerWired = false;
 
-/**
- * Split mode: load the terminal page into the left pane and wire the divider.
- * Called once provisioning has settled, so terminal.html's own provisioning
- * call finds an existing worktree instead of racing a second clone.
- */
-function openTerminal() {
-  const term = document.getElementById("term") as HTMLIFrameElement;
-  const divider = document.getElementById("divider") as HTMLDivElement;
-  if (!term.hidden) return;
-  const rel = repoPathFromLocation();
-  term.src = appPath(`terminal.html${rel ? `?repo=${encodeURIComponent(rel)}` : ""}`);
-  term.hidden = false;
-
+function wireDivider() {
   if (dividerWired) return;
   dividerWired = true;
-
+  const divider = document.getElementById("divider") as HTMLDivElement;
   const panes = document.getElementById("panes") as HTMLDivElement;
   const setSplit = (pct: number) => {
     const clamped = Math.min(90, Math.max(10, pct));

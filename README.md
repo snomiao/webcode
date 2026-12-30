@@ -20,6 +20,43 @@ Everything shares one HTTPS origin through
 proxies VS Code Web and [wtx](https://github.com/snomiao/wtx), including their
 WebSockets.
 
+## Terminal sessions
+
+Open `/webcode/_dev/` on a mounted instance or `/_dev/` at the local root.
+`/gh/_dev/` is an alias. The **Sessions** link in the terminal status bar
+opens the same manager. Search by workspace, executable, PID or TTY. Expand a
+row to inspect its processes. Click a column heading in either list to sort,
+then click again to reverse the order. **Open** attaches by WTx key without provisioning.
+
+**Recent** means PTY output within the last minute. **Quiet** sessions can
+still have running jobs. On macOS, **Idle shell** requires a disconnected,
+sleeping foreground shell with zero sampled CPU, no children or other users
+of its TTY, and no recent output. This is a heuristic. Input can be silent.
+If the directory and start time cannot identify a unique process, cleanup is
+unavailable. RSS sums can include shared pages more than once.
+
+**End idle shell** requires confirmation and rechecks the session before
+asking WTx to end it. There is no automatic cleanup. Process arguments and
+terminal output stay out of the manager API. Keep the service on a trusted
+network since anyone with access to it can use the terminals.
+
+### Upgrade WTx without ending sessions
+
+WTx keeps PTYs in memory. Restarting Webcode normally reuses the existing
+WTx listener. To run a new version alongside it, choose a free loopback TCP
+port, put just that number in `.wtx-port` next to `start.ts`, then restart
+Webcode. Leave `TERMINAL_WS_PORT` set to the previous port. The launcher
+starts WTx on the new port and the session manager lists both servers.
+Reconnects use the previous server for its live keys, even after a shell
+changes directory. New workspaces use the new server. A failed lookup on
+the previous server prevents a duplicate shell from starting.
+
+Keep both listeners available until the previous one has no live sessions.
+Then set `TERMINAL_WS_PORT` to the new port, remove `.wtx-port` and restart
+Webcode before retiring the old listener. The launcher never ends sessions
+to complete an upgrade. For rollback while both have sessions, exchange
+the two ports and restart Webcode so both remain reachable.
+
 ## Requirements
 
 - [Bun](https://bun.sh/)
@@ -144,10 +181,56 @@ Local changes are never overwritten. An existing checkout is pulled only when
 it is clean, has an upstream, is behind, and is not ahead; otherwise webcode
 fetches and leaves integration to you.
 
-By default (`?ui=both`) the page shows a PTY-backed web terminal on the left
-and VS Code on the right, split by a draggable divider (double-click resets it;
-the position is remembered per browser). Use `?ui=vscode` for VS Code only or
-`?ui=wtx` for the terminal only.
+The default page (`?ui=both`) and `?ui=wtx` mount the terminal directly.
+React and xterm load alongside provisioning. The PTY connects once the
+gateway confirms the folder. In the default view, open VS Code from the
+status bar to load its iframe. Drag the divider to resize it or double-click
+to reset it. `?ui=vscode` skips terminal assets. Existing `terminal.html?repo=…`
+links still work.
+
+The terminal defaults to DOM. Use the renderer menu in the status bar
+to switch between DOM, WebGPU and WebGL without
+reconnecting. DOM exposes text to page readers and uses less memory in
+local tests. The browser remembers your selection. A URL override such as
+`?renderer=dom`, `?renderer=webgl` or `?renderer=webgpu` takes precedence.
+When WebGPU is unavailable or the device is lost, the menu shows the DOM
+fallback. WebGPU requires a secure context such as localhost or HTTPS.
+
+The terminal uses xterm's native scrollback. When a full-screen program
+such as Codex requests mouse reporting, xterm forwards wheel events to
+the program so it can scroll its own content.
+
+WTx preserves alternate screen and mouse modes when the 1 MiB replay
+buffer rolls over. Older servers can lose the original mouse settings.
+On reconnect, Webcode checks for a clipped replay, a visible Codex prompt
+and a matching foreground Codex process. When all three checks pass,
+xterm resumes forwarding wheel events and clicks to Codex automatically.
+This currently requires macOS process inspection. Other terminals keep
+their usual mouse settings.
+
+**Undo mouse restore** disables recovery for that workspace in this tab,
+including after a refresh. **Restore mouse** enables it again. If automatic
+verification is unavailable, use **Restore mouse** manually only while the
+full-screen program is active.
+
+If the button is absent and the shell supports job control, wait for Codex
+to be idle, then press Ctrl+Z. When the shell prompt returns, run `fg` to
+let Codex re-enable mouse reporting.
+
+The experimental WebGPU addon uses internal xterm APIs. Keep the pinned
+xterm core and addons on matching builds in both the Bun and Vite bundles.
+
+The browser requests `?stream=1&status=live` for repositories. Existing
+standard checkouts can open before the first Git status arrives through the
+live subscription. Omit `status=live` to receive the snapshot in the
+provisioning response. New clones still wait for checkout and setup.
+
+For 60 seconds after a successful live open of an existing checkout, the
+production gateway can return the verified folder with the next `/gh/` page.
+It checks the Git directory identity, HEAD and environment seeding requirements
+on each hit. A hit skips the provisioning request and its background fetch.
+Git status still comes from the live subscription. These pages are private
+and sent with `no-store`. The gateway remembers up to 128 entries in memory.
 
 ## Tailscale prefix
 

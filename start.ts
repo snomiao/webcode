@@ -26,7 +26,7 @@ import net from "node:net";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SHELL_PORT = Number(process.env.PORT || 3001);
-const WTX_PORT = Number(process.env.TERMINAL_WS_PORT || 3004);
+const configuredWtxPort = Number(process.env.TERMINAL_WS_PORT || 3004);
 // Opt-in Tailscale Serve: publish the shell on the tailnet at
 //   https://<machine>.<tailnet>.ts.net<appBase>
 // mounted at appBase so nothing else on the tailnet origin is claimed. Opt-in
@@ -191,6 +191,19 @@ function freePort(): Promise<number> {
 }
 
 async function main() {
+  // A running WTx owns its PTYs. On an opt-in port change, keep existing
+  // sessions on that listener and launch the new server on the new port.
+  const portFile = path.join(HERE, ".wtx-port");
+  const wtxPort = existsSync(portFile) ? Number(readFileSync(portFile, "utf8").trim()) : configuredWtxPort;
+  if (!Number.isInteger(wtxPort) || wtxPort < 1 || wtxPort > 65535) {
+    throw new Error("Invalid WTx port");
+  }
+  const previous = wtxPort !== configuredWtxPort && await isListening(configuredWtxPort)
+    ? configuredWtxPort : undefined;
+  process.env.TERMINAL_WS_PORT = String(wtxPort);
+  if (previous) process.env.WEBCODE_PREVIOUS_WTX_PORT = String(previous);
+  else delete process.env.WEBCODE_PREVIOUS_WTX_PORT;
+
   // VS Code (`code serve-web`) is NOT started eagerly here — the vite gateway
   // spawns it lazily on demand via POST /api/vscode/start when the user clicks
   // to show VS Code.
@@ -228,8 +241,8 @@ async function main() {
 
   // 3. wtx PTY WebSocket server (web terminal backend, ?ui=wtx). Reuse one
   // that is already listening; spawn detached so it survives our restarts.
-  if (await isListening(WTX_PORT)) {
-    console.log(`[web-code] reusing wtx already listening on :${WTX_PORT}`);
+  if (await isListening(wtxPort)) {
+    console.log(`[web-code] reusing wtx already listening on :${wtxPort}`);
   } else {
     supervise("bun", [path.join(HERE, "lib", "wtx", "wtx.mjs")], "wtx terminal", true);
   }
@@ -241,7 +254,8 @@ async function main() {
     port: SHELL_PORT,
     base: appBase,
     vscodePort: VSCODE_PORT,
-    wtxPort: WTX_PORT,
+    wtxPort,
+    previousWtxPort: previous,
     previewPort,
   });
 

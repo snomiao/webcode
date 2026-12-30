@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { publishPlugins } from "./scripts/publish-plugins";
 import { appBase } from "./server-base";
 import path from "node:path";
@@ -13,7 +15,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * The shell server (port 3001). It serves:
- *   - the iframe page (web-code shell)
+ *   - the shell page (web-code shell)
  *   - `GET /__config`        — server home dir + ws root for the client
  *   - `GET /api/repo/<owner>/<repo>/tree/<branch>`
  *        — ensure the repo exists locally (clone if missing; fetch +
@@ -24,6 +26,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
  */
 export default defineConfig({
   base: appBase,
+  // The GPU addons use xterm internals. WTx has its own older dependencies,
+  // so both browser builds must resolve the matched versions at the root.
+  resolve: {
+    dedupe: [
+      "@xterm/xterm", "@xterm/addon-fit", "@xterm/addon-webgl", "@xterm/addon-search",
+      "@xterm/addon-web-links", "@xterm/addon-unicode11", "@xterm/addon-clipboard",
+    ],
+  },
   // Point vite's env-file loader at a dedicated empty dir so it never picks up
   // `.env` / `.env.local` (from this lab or the repo root). The shell server is
   // an embedded dev tool — it runs purely on the system/default process env,
@@ -44,6 +54,45 @@ export default defineConfig({
   },
   plugins: [
     react(),
+    {
+      name: "webcode-preload-terminal",
+      apply: "build",
+      transformIndexHtml(_, { chunk, bundle }) {
+        // Fetch xterm alongside the shell, before the shell's dynamic import
+        // runs. Keep the VS Code-only route free of the terminal bundle.
+        if (!chunk || !bundle) return;
+        const terminal = chunk.dynamicImports.map(name => bundle[name]).find(
+          item => item?.type === "chunk" && item.facadeModuleId?.endsWith("/terminal.tsx"),
+        );
+        if (terminal?.type !== "chunk") return;
+        const files = [terminal.fileName, ...(terminal.viteMetadata?.importedCss ?? [])];
+        return [{
+          tag: "script",
+          children: `if (!/\\/_dev\\/?$/.test(location.pathname) && ["both","wtx"].includes(new URLSearchParams(location.search).get("ui") || "both")) {
+            for (const href of ${JSON.stringify(files.map(file => appBase + file))}) {
+              const link = document.createElement("link");
+              link.rel = href.endsWith(".css") ? "preload" : "modulepreload";
+              if (link.rel === "preload") link.as = "style";
+              link.crossOrigin = "";
+              link.href = href;
+              document.head.append(link);
+            }
+          }`,
+        }];
+      },
+    },
+    {
+      name: "webcode-compress-chunks",
+      apply: "build",
+      writeBundle(options, bundle) {
+        // Vite rewrites dynamic preload dependencies during generateBundle.
+        // Compress only the final JS so both encodings run the same code.
+        for (const chunk of Object.values(bundle)) {
+          if (chunk.type !== "chunk" || chunk.code.length < 1024) continue;
+          writeFileSync(path.join(options.dir!, chunk.fileName + ".gz"), gzipSync(chunk.code));
+        }
+      },
+    },
     { name: "webcode-status-plugins", apply: "build", writeBundle: options => publishPlugins(options.dir) },
     {
       name: "web-code-shell",
@@ -81,7 +130,7 @@ function installGateway(
       const request = new Request(url, {
         method: req.method,
         headers: req.headers as Record<string, string>,
-        body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
+        body: hasBody ? (Readable.toWeb(req) as unknown as ReadableStream) : undefined,
         signal: ac.signal,
         // @ts-expect-error node streaming request bodies
         duplex: "half",

@@ -7,6 +7,7 @@
  *   GET  <base>api/vscode/status            lazy VS Code lifecycle
  *   POST <base>api/vscode/start|stop
  *   GET  <base>api/system/stats             host CPU/RAM/swap/disk
+ *   GET/POST <base>api/terminals            list sessions / end one idle shell
  *   *    <base>api/repo/<owner>/<repo>/tree/<branch>   provision (see below)
  *   GET  <base>api/watch/<spec>             SSE git status (POST ?refresh)
  *   WS   <base>api/watch-ws                 multiplexed git status socket
@@ -18,6 +19,7 @@
 import os from "node:os";
 import path from "node:path";
 import {
+  checkoutIdentity,
   createBranch,
   createRepo,
   parseSpec,
@@ -28,6 +30,7 @@ import {
 } from "./provision";
 import { legacyRepoRedirect } from "./repo-route";
 import { getSystemStats } from "./system-stats";
+import { createSessionManager } from "./terminal-sessions";
 import { getVscodeStatus, startVscodeServer, stopVscodeServer } from "./vscode-server";
 
 /** The minimum a WebSocket needs for the watch socket (Bun's and `ws`'s both fit). */
@@ -41,6 +44,8 @@ const json = (status: number, body: unknown, headers: Record<string, string> = {
 
 export function createGateway(base: string) {
   const bare = base.slice(0, -1);
+  const terminals = createSessionManager(Number(process.env.TERMINAL_WS_PORT || 3004),
+    undefined, Number(process.env.WEBCODE_PREVIOUS_WTX_PORT) || undefined);
 
   /** The base exists for the Tailscale mount; locally the app answers at the root too. */
   const normalizeUrl = (url: URL): URL => {
@@ -92,6 +97,8 @@ export function createGateway(base: string) {
       }
     }
 
+    if (p === `${base}api/terminals`) return terminals(req);
+
     if (p === `${base}api/system/stats`) {
       const noStore = { "Cache-Control": "no-store" };
       if (req.method !== "GET") return json(405, { error: "method not allowed" }, noStore);
@@ -119,23 +126,36 @@ export function createGateway(base: string) {
           // NDJSON progress lines, then one {type:"result"}. Pings keep
           // proxies from dropping the connection during a quiet install.
           const enc = new TextEncoder();
+          const live = !isPost && q.get("status") === "live";
+          // Decide whether this is a single cacheable result before sending
+          // headers. A clone's very first progress line still streams immediately.
+          let firstLine!: (identity?: string) => void;
+          const first = new Promise<string | undefined>(resolve => { firstLine = resolve; });
+          let cancelled = false;
           const body = new ReadableStream<Uint8Array>({
             async start(ctrl) {
-              const line = (o: object) => ctrl.enqueue(enc.encode(`${JSON.stringify(o)}\n`));
+              const line = (o: object, identity?: string) => {
+                firstLine(identity);
+                if (!cancelled) ctrl.enqueue(enc.encode(`${JSON.stringify(o)}\n`));
+              };
               const ping = setInterval(() => line({ type: "ping" }), 15_000);
               try {
-                const result = await provision(spec, recover, (pr) => line({ type: "progress", ...pr }));
-                line({ type: "result", result });
+                const result = await provision(spec, recover, (pr) => line({ type: "progress", ...pr }), live ? "live" : "inline");
+                const identity = live && result.ok && result.existed && !result.git ? checkoutIdentity(result.folder) : undefined;
+                line({ type: "result", result }, identity);
               } catch (e) {
                 line({ type: "result", result: { ok: false, error: String(e) } });
               } finally {
                 clearInterval(ping);
-                ctrl.close();
+                if (!cancelled) ctrl.close();
               }
             },
+            cancel() { cancelled = true; },
           });
+          const identity = live ? await first : undefined;
           return new Response(body, {
             headers: {
+              ...(identity ? { "X-Webcode-Ready": identity } : {}),
               "Content-Type": "application/x-ndjson",
               "Cache-Control": "no-cache",
               "X-Accel-Buffering": "no",

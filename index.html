@@ -31,7 +31,10 @@
         min-width: 0;
       }
       #term {
-        flex: 1 1 auto;
+        flex: 1 1 0;
+        min-width: 0;
+        height: 100%;
+        overflow: hidden;
       }
       #panes.split #term {
         flex: 0 0 var(--split, 40%);
@@ -102,7 +105,7 @@
   <body>
     <div id="msg">Loading…</div>
     <div id="panes">
-      <iframe id="term" hidden></iframe>
+      <div id="term" hidden></div>
       <div id="divider" hidden title="Drag to resize · double-click to reset"></div>
       <div id="vscode-pane" hidden>
         <div id="vscode-status" hidden>Starting VS Code…</div>

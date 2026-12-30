@@ -9,6 +9,13 @@ import { appPath } from "./app-base";
 /** `wsRoot` is the absolute workspace-root path (server-joined). */
 export type Config = { home: string; wsRoot: string };
 
+export async function workspaceRoot(): Promise<string> {
+  const response = await fetch(appPath("__config"));
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const config: Config = await response.json();
+  return config.wsRoot;
+}
+
 export type GitStatus = {
   branch: string;
   head: string;
@@ -74,7 +81,11 @@ export async function provisionFromLocation(
   try {
     const params = new URLSearchParams();
     if (recover) params.set("recover", "1");
-    if (onProgress) params.set("stream", "1");
+    if (onProgress) {
+      params.set("stream", "1");
+      // The shell and standalone terminal both subscribe to watchStatusLive.
+      if (!recover) params.set("status", "live");
+    }
     const qs = params.size ? `?${params}` : "";
     const res = await fetch(
       appPath(`api/repo/${rel}${qs}`),
@@ -216,11 +227,7 @@ export function progressView(el: HTMLElement, rel: string) {
 export function statusNote(r: ProvisionResult, rel: string): string {
   const g = r.git;
   const parts = [
-    r.action === "cloned" || r.action === "created"
-      ? r.action
-      : r.existed
-        ? r.action
-        : "ready",
+    r.action === "none" ? "ready" : r.action,
     g ? `@ ${g.head}` : "",
     g && g.dirty ? "· local changes" : "",
     g && g.behind ? `· ${g.behind} behind` : "",

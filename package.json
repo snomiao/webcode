@@ -12,7 +12,7 @@
     "dev": "BUN_PUBLIC_BASE_URL=/ bun --hot dev-server.ts",
     "build": "vite build",
     "plugins": "bun scripts/publish-plugins.ts",
-    "typecheck": "tsrs --noEmit --moduleResolution bundler --module preserve --target es2022 --jsx react-jsx --skipLibCheck --types bun,node vite-env.d.ts cli.ts service/index.ts service/types.ts service/util.ts service/windows.ts service/systemd.ts service/oxmgr.ts start.ts front-door.ts gateway.ts dev-server.ts vscode-server.ts system-stats.ts vite.config.ts shell.ts terminal.tsx provision.ts provision-client.ts plugins/git.ts scripts/publish-plugins.ts",
+    "typecheck": "tsrs --noEmit --moduleResolution bundler --module preserve --target es2022 --jsx react-jsx --skipLibCheck --types bun,node vite-env.d.ts cli.ts service/index.ts service/types.ts service/util.ts service/windows.ts service/systemd.ts service/oxmgr.ts start.ts front-door.ts gateway.ts dev-server.ts vscode-server.ts system-stats.ts vite.config.ts shell.ts terminal.tsx terminal-page.ts provision.ts provision-client.ts plugins/git.ts scripts/publish-plugins.ts",
     "test:postinstall": "bun test scripts/install-wtx.test.ts"
   },
   "devDependencies": {
@@ -27,12 +27,14 @@
   },
   "dependencies": {
     "@parcel/watcher": "^2.5.6",
-    "@xterm/addon-clipboard": "^0.2.0",
-    "@xterm/addon-fit": "^0.11.0",
-    "@xterm/addon-search": "^0.16.0",
-    "@xterm/addon-unicode11": "^0.9.0",
-    "@xterm/addon-web-links": "^0.12.0",
-    "@xterm/xterm": "^6.0.0",
+    "@partty/addon-webgpu": "0.1.9",
+    "@xterm/addon-clipboard": "0.3.0-beta.303",
+    "@xterm/addon-fit": "0.12.0-beta.301",
+    "@xterm/addon-search": "0.17.0-beta.301",
+    "@xterm/addon-unicode11": "0.10.0-beta.301",
+    "@xterm/addon-web-links": "0.13.0-beta.301",
+    "@xterm/addon-webgl": "0.20.0-beta.300",
+    "@xterm/xterm": "6.1.0-beta.304",
     "react": "^18",
     "react-dom": "^18",
     "ws": "^8.21.0"
