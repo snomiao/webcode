@@ -259,6 +259,10 @@ function TerminalApp({ cwd, session, rel, git, panel, onReady }: TerminalProps) 
   const [nativeRenderer, setNativeRenderer] = useState<TerminalRenderer>("dom");
   const [gpu, setGpu] = useState<GpuState>("loading");
   const [term, setTerm] = useState<Terminal>();
+  // Focus once on mount. A slow terminal must not take focus from another pane or control.
+  useEffect(() => {
+    if (term && document.activeElement === document.body) term.focus();
+  }, [term]);
   const [mouseRecovery, setMouseRecovery] = useState<"available" | "enabled">();
   const mouseCheck = useRef<AbortController>();
   const mouseOptOut = "webcode:mouse-off:" + (session || cwd);
