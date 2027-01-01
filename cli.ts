@@ -120,7 +120,7 @@ async function tailscaleUrls(port: number): Promise<string[]> {
 
 
 function normBase(raw: string | undefined): string {
-  const t = (raw || "/").trim().replace(/^\/+|\/+$/g, "");
+  const t = (raw || "/webcode/").trim().replace(/^\/+|\/+$/g, "");
   return t ? `/${t}/` : "/";
 }
 

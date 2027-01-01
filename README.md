@@ -252,7 +252,7 @@ tailscale serve --bg --https=443 --set-path=/gh http://127.0.0.1:3001/webcode/gh
 Open `https://<machine>.<tailnet>.ts.net/gh/<owner>/<repo>/tree/<branch>`,
 optionally followed by `?ui=wtx`. Keep the `/webcode` mount for assets, APIs,
 and existing links. Each proxy target restores the prefix stripped by Serve.
-`WEBCODE_BASE_PATH` defaults to `/` for local use. The Serve route persists;
+`WEBCODE_BASE_PATH` defaults to `/webcode/`. Set it to `/` for a root-mounted production build. The Serve route persists;
 keep the Webcode process running separately.
 
 Alternatively, set `TAILSCALE_SERVE=1`: `start.ts` then allows the machine's

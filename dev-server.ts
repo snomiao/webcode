@@ -97,7 +97,6 @@ for (const pre of prefixes) {
   for (const p of ["api/*", "__config", "plugins/*", "_vscode/*", "_wtx/*", "github.com/*"]) routes[pre + p] = backend;
   routes[pre + "terminal.html"] = terminal;
 }
-if (appBase !== "/") routes["/gh/*"] = backend; // legacy unprefixed repo URLs -> 308
 routes["/*"] = index; // every other path is the SPA shell (repo URLs, the root, …)
 
 const server = Bun.serve<Data, any>({

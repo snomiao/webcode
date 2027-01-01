@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { legacyRepoRedirect, repoPath, serveMounts } from "./repo-route";
+import { legacyRepoRedirect, normalizeBase, repoPath, serveMounts } from "./repo-route";
 
 describe("repository URLs", () => {
+  test("default mount keeps assets under /webcode/ unless explicitly overridden", () => {
+    expect(normalizeBase()).toBe("/webcode/");
+    expect(normalizeBase("/")).toBe("/");
+    expect(normalizeBase("custom")).toBe("/custom/");
+  });
+
   test("tailnet mounts restore both /webcode and /gh", () => {
     expect(serveMounts("/webcode", 3001)).toEqual([
       { mount: "/webcode", target: "http://127.0.0.1:3001/webcode/" },
