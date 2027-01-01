@@ -84,6 +84,14 @@ test("WTx proxy deduplicates probes and rechecks identity, output and clients be
     current = { ...shell, lastActivity: shell.lastActivity + 1 };
     expect((await post()).status).toBe(409);
     expect(deletes).toBe(0);
+    const kill = (data = proof) => post(data, "same-origin", "kill-terminal");
+    expect((await kill()).status).toBe(409);
+    current = { ...shell, clients: 1 };
+    expect((await kill({ ...proof, startedAt: shell.startedAt + 1 })).status).toBe(409);
+    expect(deletes).toBe(0);
+    expect((await kill()).status).toBe(200);
+    expect(deletes).toBe(1);
+    deletes = 0;
     current = shell;
     expect((await post()).status).toBe(200);
     expect(deletes).toBe(1);

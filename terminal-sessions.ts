@@ -179,25 +179,34 @@ export function createSessionManager(port: number, probe = inspect, previous?: n
       }
       if (req.method !== "POST") return reply(405, { error: "Method not allowed" });
       // Require an explicit same-origin browser action. No bulk termination.
-      if (site !== "same-origin" || req.headers.get("x-webcode-action") !== "end-idle-shell" ||
+      const action = req.headers.get("x-webcode-action");
+      const kill = action === "kill-terminal";
+      if (site !== "same-origin" || (!kill && action !== "end-idle-shell") ||
           req.headers.get("content-type") !== "application/json") {
         return reply(403, { error: "Confirmation required" });
       }
       const body = await req.json().catch(() => null);
       if (typeof body?.key !== "string" || !/^[\w-]+$/.test(body.key) ||
-          ![body.pid, body.startedAt, body.lastOutput].every(Number.isSafeInteger)) {
+          !Number.isSafeInteger(body.startedAt) || (!kill && ![body.pid, body.lastOutput].every(Number.isSafeInteger))) {
         return reply(400, { error: "Invalid session" });
       }
       // Inspect again, then read WTx last so a client that reconnected
       // during the slower ps/lsof queries is seen before deletion.
       const owner = previous && (await list(previous)).some(s => !s.exited && s.key === body.key) ? previous : port;
-      const ps = await probe(owner);
-      const fresh = snapshot(await list(owner), ps).sessions.find(s => s.key === body.key);
-      if (fresh?.status !== "idle" || fresh.startedAt !== body.startedAt ||
-          fresh.lastOutput !== body.lastOutput || fresh.processes[0].pid !== body.pid) {
-        return reply(409, { error: "Session changed or is no longer idle. Refresh and check again." });
+      if (kill) {
+        const current = (await list(owner)).find(s => s.key === body.key);
+        if (!current || current.exited || !current.clients || current.startedAt !== body.startedAt) {
+          return reply(409, { error: "Terminal changed or disconnected. Check the session and try again." });
+        }
+      } else {
+        const ps = await probe(owner);
+        const fresh = snapshot(await list(owner), ps).sessions.find(s => s.key === body.key);
+        if (fresh?.status !== "idle" || fresh.startedAt !== body.startedAt ||
+            fresh.lastOutput !== body.lastOutput || fresh.processes[0].pid !== body.pid) {
+          return reply(409, { error: "Session changed or is no longer idle. Refresh and check again." });
+        }
       }
-      const result = await request(sessionsUrl(owner) + "/" + fresh.key, "DELETE");
+      const result = await request(sessionsUrl(owner) + "/" + body.key, "DELETE");
       if (!result.ok) throw new Error("WTx refused to end session");
       cached = undefined;
       return reply(200, { ok: true });

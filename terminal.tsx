@@ -190,6 +190,38 @@ type TerminalProps = {
 function TerminalApp({ cwd, session, rel, git, panel, onReady }: TerminalProps) {
   // Prioritize the PTY handshake over the status socket, plugins and host
   // probes. Keep status controls working when the PTY is offline or hidden.
+  const [killState, setKillState] = useState<"idle" | "first" | "final" | "busy" | "ended">("idle");
+  const [killError, setKillError] = useState("");
+  const target = useRef<{ key: string; startedAt: number } | null>(null);
+  const killTerminal = async () => {
+    setKillState("busy");
+    setKillError("");
+    try {
+      if (killState === "idle") {
+        const key = session || await terminalKey(cwd.replaceAll("\\", "/"));
+        const res = await fetch(appPath("api/terminals") + "?summary", { cache: "no-store" });
+        if (!res.ok) throw new Error("Cannot check terminal session");
+        const snapshot: import("./terminal-sessions").SessionSnapshot = await res.json();
+        const current = snapshot.sessions.find(s => s.key === key);
+        if (!current) throw new Error("Terminal session not found");
+        target.current = { key, startedAt: current.startedAt };
+        setKillState("first");
+        return;
+      }
+      const res = await fetch(appPath("api/terminals"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Webcode-Action": "kill-terminal" },
+        body: JSON.stringify(target.current),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || "Could not kill terminal");
+      setKillState("ended");
+    } catch (error) {
+      setKillError(error instanceof Error ? error.message : "Could not kill terminal");
+      setKillState("idle");
+    }
+  };
+
   const [ready, setReady] = useState(false);
   useEffect(() => {
     if (ready) {
@@ -393,7 +425,11 @@ function TerminalApp({ cwd, session, rel, git, panel, onReady }: TerminalProps) 
   return (
     <div style={{ display: "flex", flexDirection: "column", width: "100%", height: "100%" }}>
       <div ref={host} style={{ flex: 1, minHeight: 0 }}>
-        <WTx
+        {killState === "ended" ? (
+          <div style={{ color: "#ccc", padding: 16 }}>Terminal killed. <a href={session ? appPath("_dev/") : location.href}>
+            {session ? "View sessions" : "Open terminal"}
+          </a></div>
+        ) : <WTx
           wsUrl={appPath("_wtx/")}
           cwd={cwd}
           session={session}
@@ -401,7 +437,21 @@ function TerminalApp({ cwd, session, rel, git, panel, onReady }: TerminalProps) 
           onRendererChange={onRendererChange}
           onReplayEnd={recoverMouse}
           onActivity={ready ? undefined : () => setReady(true)}
-        />
+        />}
+        {(killState === "first" || killState === "final") && (
+          <dialog key={killState} ref={(dialog) => { if (dialog && !dialog.open) dialog.showModal(); }}
+            aria-labelledby="kill-question" onCancel={() => setKillState("idle")}
+            onKeyDown={(event) => { if (event.repeat && event.key === "Enter") event.preventDefault(); }}
+            style={{ background: "#202020", color: "#eee", border: "1px solid #666", borderRadius: 6 }}>
+            <strong id="kill-question">
+              {killState === "first" ? "Kill this terminal?" : "Final confirmation — kill now?"}
+            </strong>
+            <p>{killState === "first" ? "This stops the shell for all tabs sharing this session." : "Running programs may lose unsaved work."}</p>
+            <p style={{ overflowWrap: "anywhere" }}>{session || cwd}</p>
+            <button autoFocus onClick={() => killState === "first" ? setKillState("final") : void killTerminal()}>Yes</button>{" "}
+            <button onClick={() => setKillState("idle")}>Cancel</button>
+          </dialog>
+        )}
       </div>
       <div
         data-wtx-status-bar
@@ -476,6 +526,13 @@ function TerminalApp({ cwd, session, rel, git, panel, onReady }: TerminalProps) 
             </span>
           )}
         </div>
+        {killError && <span role="alert" style={{ color: "#ffaca5" }}>{killError}</span>}
+        {killState !== "ended" && (
+          <button type="button" data-testid="terminal-kill" disabled={killState !== "idle"}
+            style={{ ...STATUS_BTN_STYLE, color: "#ffaca5" }} onClick={() => void killTerminal()}>
+            Kill terminal
+          </button>
+        )}
         <a href={appPath("_dev/")} target={session ? "_self" : "_blank"} rel="noopener"
           title="Manage terminal sessions" style={{ color: "inherit", textDecoration: "none" }}>Sessions</a>
         <select

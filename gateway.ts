@@ -7,7 +7,7 @@
  *   GET  <base>api/vscode/status            lazy VS Code lifecycle
  *   POST <base>api/vscode/start|stop
  *   GET  <base>api/system/stats             host CPU/RAM/swap/disk
- *   GET/POST <base>api/terminals            list sessions / end one idle shell
+ *   GET/POST <base>api/terminals            list sessions / end one shell
  *   *    <base>api/repo/<owner>/<repo>/tree/<branch>   provision (see below)
  *   GET  <base>api/watch/<spec>             SSE git status (POST ?refresh)
  *   WS   <base>api/watch-ws                 multiplexed git status socket
