@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { appBase } from "./server-base";
 import { serveMounts } from "./repo-route";
 import { findTailscale } from "./find-tailscale";
-import { startFrontDoor } from "./front-door";
+import { SERVICE_DIST, startFrontDoor } from "./front-door";
 import { VSCODE_PORT } from "./vscode-server";
 import net from "node:net";
 
@@ -101,7 +101,7 @@ function supervise(cmd: string, args: string[], label: string, detached = false)
 }
 
 
-// Stamp of the inputs dist/ was last built from. Kept outside dist/ so
+// Stamp of the inputs service-dist/ was last built from. Kept outside service-dist/ so
 // `vite preview` doesn't serve it.
 const BUILD_STAMP_FILE = path.join(HERE, "node_modules", ".cache", "webcode-build-stamp");
 
@@ -219,11 +219,11 @@ async function main() {
   // `vite preview` (static + /api gateway) behind the front door below.
   {
     const stamp = buildStamp();
-    if (existsSync(path.join(HERE, "dist", "index.html")) && readText(BUILD_STAMP_FILE) === stamp) {
+    if (existsSync(path.join(HERE, SERVICE_DIST, "index.html")) && readText(BUILD_STAMP_FILE) === stamp) {
       console.log("[web-code] shell bundle is up to date; skipping vite build");
     } else {
       console.log("[web-code] building shell (vite build)…");
-      const built = spawnSync("bunx", ["vite", "build"], {
+      const built = spawnSync("bunx", ["vite", "build", "--outDir", SERVICE_DIST], {
         stdio: "inherit",
         shell: NEEDS_SHELL,
         cwd: HERE,
@@ -237,7 +237,7 @@ async function main() {
     }
   }
   const previewPort = await freePort();
-  supervise("bunx", ["vite", "preview", "--host", "127.0.0.1", "--port", String(previewPort), "--strictPort"], "vite shell");
+  supervise("bunx", ["vite", "preview", "--outDir", SERVICE_DIST, "--host", "127.0.0.1", "--port", String(previewPort), "--strictPort"], "vite shell");
 
   // 3. wtx PTY WebSocket server (web terminal backend, ?ui=wtx). Reuse one
   // that is already listening; spawn detached so it survives our restarts.
@@ -247,7 +247,7 @@ async function main() {
     supervise("bun", [path.join(HERE, "lib", "wtx", "wtx.mjs")], "wtx terminal", true);
   }
 
-  // 4. front door: dist/ + /_vscode + /_wtx, live-overridden by `bun run dev`
+  // 4. front door: service-dist/ + /_vscode + /_wtx, live-overridden by `bun run dev`
   // (.dev-server.json) without restarting anything.
   const frontDoor = startFrontDoor({
     root: HERE,

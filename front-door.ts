@@ -90,7 +90,7 @@ export function startFrontDoor(opts: {
   previewPort: number;
 }) {
   const { root, base } = opts;
-  const dist = path.join(root, "dist");
+  const dist = path.join(root, SERVICE_DIST);
   const devFile = path.join(root, DEV_FILE);
   const checkouts = new CheckoutCache();
 
@@ -248,3 +248,6 @@ export function startFrontDoor(opts: {
     },
   };
 }
+
+// Keep local Vite builds from replacing the mounted service bundle.
+export const SERVICE_DIST = "service-dist";

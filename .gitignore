@@ -1,5 +1,6 @@
 node_modules/
 dist/
+service-dist/
 /tmp/
 # VS Code serve-web data dir (seeded at runtime)
 .vscode-serve-web/
